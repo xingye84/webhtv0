@@ -21,6 +21,7 @@ import androidx.core.content.ContextCompat;
 
 import com.fongmi.android.tv.R;
 import com.fongmi.android.tv.databinding.DialogVoiceControlBinding;
+import com.fongmi.android.tv.bean.Device;
 import com.fongmi.android.tv.server.ServerToken;
 import androidx.fragment.app.DialogFragment;
 import com.fongmi.android.tv.utils.NsdDeviceDiscovery;
@@ -99,6 +100,10 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
     private int winWidth;
     /** 当前目标端类型：tv / mobile（来自 /voice?cmd=ping 的回包）。 */
     private String targetType = "tv";
+    /** 当前面板是否为横屏形态（画面在左、按钮在右），折叠只在竖屏触控面板生效。 */
+    private boolean landscape;
+    /** 触控面板按钮组是否展开；默认收起，只留底部一条横条，画面撑开。 */
+    private boolean sheetExpanded;
     private long lastMoveSent;
     /** 还没发出去的移动点（归一化坐标），攒一批一起发，手势才连续。 */
     private final java.util.List<int[]> pendingMoves = new java.util.ArrayList<>();
@@ -162,6 +167,14 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         key(binding.right, "right");
         key(binding.ok, "ok");
         binding.mode.setOnClickListener(view -> toggleMode());
+        mediaKey(binding.prevEp, "prev", R.string.voice_remote_prev_ep);
+        mediaKey(binding.nextEp, "next", R.string.voice_remote_next_ep);
+        mediaKey(binding.volDown, "volume_down", R.string.voice_remote_vol_down);
+        mediaKey(binding.volUp, "volume_up", R.string.voice_remote_vol_up);
+        binding.sheetHandle.setOnClickListener(view -> {
+            sheetExpanded = !sheetExpanded;
+            applySheet();
+        });
         // 手机远程没有按键区，用右上角这个返回代替手势返回
         key(binding.mobileBack, "back");
         applyInputMode();
@@ -326,6 +339,7 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
     private void handleResult(String target, String text, Result result) {
         if (result.code == 401) {
             if (isLocal(target)) show(str(R.string.voice_overlay_failed, "401"));
+            else if (needsLanPairing(result)) show(R.string.voice_pair_required);
             else pair(target, text);
             return;
         }
@@ -347,6 +361,36 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         run(() -> request(target, "cmd=nav&k=" + key + selfParam(target), token(target)));
     }
 
+    private void mediaKey(com.google.android.material.button.MaterialButton button, String type, int labelRes) {
+        button.setOnClickListener(view -> control(type, labelRes));
+    }
+
+    /**
+     * 播放控制（上一集/下一集/音量±）走 control 接口：对端在同一个地方执行，
+     * 语音与按键不会各有一套行为；401 与方向键一样进配对流程。
+     */
+    private void control(String type, int labelRes) {
+        String target = Prefers.getString(KEY_TARGET, "");
+        if (TextUtils.isEmpty(target)) {
+            chooseDevice();
+            return;
+        }
+        show(R.string.voice_overlay_sending);
+        run(() -> {
+            Result result = request(target, "cmd=control&type=" + type + selfParam(target), token(target));
+            handler.post(() -> {
+                if (result.code == 401) {
+                    if (isLocal(target)) show(str(R.string.voice_overlay_failed, "401"));
+                    else if (needsLanPairing(result)) show(R.string.voice_pair_required);
+                    else pair(target, "");
+                    return;
+                }
+                if (result.code != 200) show(str(R.string.voice_key_failed, result.code + " " + result.body));
+                else show(str(R.string.voice_nav_done, str(labelRes)));
+            });
+        });
+    }
+
     /** 发一个方向/菜单键给目标设备，由它投给当前前台界面。 */
     private void nav(String key, boolean hold) {
         String target = Prefers.getString(KEY_TARGET, "");
@@ -360,6 +404,7 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
             handler.post(() -> {
                 if (result.code == 401) {
                     if (isLocal(target)) show(str(R.string.voice_overlay_failed, "401"));
+                    else if (needsLanPairing(result)) show(R.string.voice_pair_required);
                     else pair(target, "");
                     return;
                 }
@@ -421,7 +466,7 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
 
     /**
      * 按键区形态：
-     * 远程是手机 → 没有方向键语义，整块按键区隐藏，只留语音/文本；
+     * 远程是手机 → 没有方向键语义，藏方向盘和返回行，媒体行（上下集/音量）保留；
      * 远程是电视 → 默认方向键盘，右上角可切到触摸板（模拟鼠标）。
      */
     private void applyRemoteUi() {
@@ -430,12 +475,13 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         int mode = Prefers.getInt(KEY_MODE, 0);
         // 手机端没有方向键语义，但一样能被触摸板"点"：固定给触控面板，不给切换按钮
         boolean touchpad = mobile || mode == 1;
-        // 触摸板模式只藏方向盘：返回/菜单/首页是任何形态都要用的，不能跟着一起藏
-        binding.keyArea.setVisibility(mobile ? android.view.View.GONE : android.view.View.VISIBLE);
+        // 触摸板模式只藏方向盘：返回/媒体行是任何形态都要用的，不能跟着一起藏。
+        // 手机对端没有方向键语义，但媒体行（上下集/音量）照样有用，所以按键区本身不再整块隐藏。
         int dpad = touchpad ? android.view.View.GONE : android.view.View.VISIBLE;
-        binding.up.setVisibility(dpad);
-        binding.down.setVisibility(dpad);
-        binding.dpadRow.setVisibility(dpad);
+        binding.keyArea.setVisibility(android.view.View.VISIBLE);
+        binding.dpadWrap.setVisibility(mobile ? android.view.View.GONE : dpad);
+        binding.rowFirst.setVisibility(mobile ? android.view.View.GONE : android.view.View.VISIBLE);
+        binding.rowMedia.setVisibility(android.view.View.VISIBLE);
         binding.pad.setVisibility(touchpad ? android.view.View.VISIBLE : android.view.View.GONE);
         applyLayout(touchpad && "tv".equals(targetType) && !padRotate());
         if (touchpad) startFrames(); else stopFrames();
@@ -443,6 +489,19 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         binding.mode.setVisibility(TextUtils.isEmpty(Prefers.getString(KEY_TARGET, "")) || mobile ? android.view.View.GONE : android.view.View.VISIBLE);
         binding.mobileBack.setVisibility(mobile ? android.view.View.VISIBLE : android.view.View.GONE);
         binding.mode.setText(mode == 1 ? R.string.voice_mode_keys : R.string.voice_mode_touchpad);
+        applySheet();
+    }
+
+    /**
+     * 触控面板的按钮组折叠：竖屏触控形态下默认收起，只在底部留一条横条，画面吃满剩余高度；
+     * 点横条展开完整按钮组，画面按剩余空间等比压缩；再点收回。按键形态与横屏形态不折叠。
+     */
+    private void applySheet() {
+        if (binding == null) return;
+        boolean sheetMode = binding.pad.getVisibility() == android.view.View.VISIBLE && !landscape;
+        boolean collapsed = sheetMode && !sheetExpanded;
+        binding.sheetHandle.setVisibility(sheetMode ? android.view.View.VISIBLE : android.view.View.GONE);
+        binding.rightSide.setVisibility(collapsed ? android.view.View.GONE : android.view.View.VISIBLE);
     }
 
     /**
@@ -451,6 +510,7 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
      */
     private void applyLayout(boolean landscape) {
         if (binding == null) return;
+        this.landscape = landscape;
         android.widget.LinearLayout body = binding.body;
         android.widget.LinearLayout right = binding.rightSide;
         android.widget.LinearLayout.LayoutParams left = (android.widget.LinearLayout.LayoutParams) binding.padWrap.getLayoutParams();
@@ -468,6 +528,7 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
             binding.rowSecond.setOrientation(android.widget.LinearLayout.VERTICAL);
             binding.rowFirst.setOrientation(android.widget.LinearLayout.HORIZONTAL);
             moveInputToRoot();
+            moveMediaRowOut();
             moveFirstRowOut();
         } else {
             left.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
@@ -490,9 +551,30 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
             binding.rowFirst.setOrientation(android.widget.LinearLayout.HORIZONTAL);
             moveInputBack();
             moveFirstRowIn();
+            moveMediaRowIn();
         }
-        int pad = (int) com.fongmi.android.tv.utils.ResUtil.dp2px(landscape ? 6 : 16);
-        binding.getRoot().setPadding(pad, binding.getRoot().getPaddingTop(), pad, binding.getRoot().getPaddingBottom());
+        // 触摸板铺满整屏时，只有最外层面板留 5dp 内边距，画面容器本身不留任何内外距
+        boolean edge = !landscape && left.weight == 1;
+        int pad = edge ? (int) com.fongmi.android.tv.utils.ResUtil.dp2px(5) : (int) com.fongmi.android.tv.utils.ResUtil.dp2px(landscape ? 6 : 16);
+        int padBottom = edge ? (int) com.fongmi.android.tv.utils.ResUtil.dp2px(5) : (int) com.fongmi.android.tv.utils.ResUtil.dp2px(16);
+        left.topMargin = edge ? 0 : (int) com.fongmi.android.tv.utils.ResUtil.dp2px(8);
+        left.bottomMargin = edge ? 0 : left.bottomMargin;
+        if (edge) {
+            // 镜像套了两层容器（padWrap + pad），两层的内边距和外边距都要清零，任何一层留着都贴不了边
+            left.setMarginStart(0);
+            left.setMarginEnd(0);
+            binding.padWrap.setPadding(0, 0, 0, 0);
+            binding.pad.setPadding(0, 0, 0, 0);
+            android.view.ViewGroup.LayoutParams inner = binding.pad.getLayoutParams();
+            if (inner instanceof android.view.ViewGroup.MarginLayoutParams) {
+                android.view.ViewGroup.MarginLayoutParams innerMargin = (android.view.ViewGroup.MarginLayoutParams) inner;
+                innerMargin.setMarginStart(0);
+                innerMargin.setMarginEnd(0);
+                innerMargin.topMargin = 0;
+                innerMargin.bottomMargin = 0;
+            }
+        }
+        binding.getRoot().setPadding(pad, binding.getRoot().getPaddingTop(), pad, padBottom);
         binding.padWrap.setLayoutParams(left);
         android.view.ViewGroup.LayoutParams padParams = binding.pad.getLayoutParams();
         if (padParams != null) {
@@ -519,7 +601,29 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         binding.rowFirst.setOrientation(android.widget.LinearLayout.HORIZONTAL);
         android.widget.LinearLayout.LayoutParams params = new android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         params.topMargin = (int) com.fongmi.android.tv.utils.ResUtil.dp2px(8);
-        binding.getRoot().addView(binding.rowFirst, binding.getRoot().getChildCount(), params);
+        int index = binding.getRoot().indexOfChild(binding.sheetHandle);
+        binding.getRoot().addView(binding.rowFirst, index < 0 ? binding.getRoot().getChildCount() : index, params);
+    }
+
+    /** 横屏时媒体行也跟着铺到画面下方，位于返回行之上。 */
+    private void moveMediaRowOut() {
+        android.view.ViewGroup parent = (android.view.ViewGroup) binding.rowMedia.getParent();
+        if (parent == null || parent.getId() == R.id.rootVoice) return;
+        parent.removeView(binding.rowMedia);
+        android.widget.LinearLayout.LayoutParams params = new android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.topMargin = (int) com.fongmi.android.tv.utils.ResUtil.dp2px(6);
+        int index = binding.getRoot().indexOfChild(binding.sheetHandle);
+        binding.getRoot().addView(binding.rowMedia, index < 0 ? binding.getRoot().getChildCount() : index, params);
+    }
+
+    /** 竖屏时媒体行放回按键区，排在返回行下面。 */
+    private void moveMediaRowIn() {
+        android.view.ViewGroup parent = (android.view.ViewGroup) binding.rowMedia.getParent();
+        if (parent == binding.keyArea) return;
+        if (parent != null) parent.removeView(binding.rowMedia);
+        android.widget.LinearLayout.LayoutParams params = new android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.topMargin = (int) com.fongmi.android.tv.utils.ResUtil.dp2px(6);
+        binding.keyArea.addView(binding.rowMedia, binding.keyArea.getChildCount(), params);
     }
 
     /** 竖屏时放回按键区（方向盘下面）。 */
@@ -617,8 +721,15 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         }
         winWidth = width;
         dialog.getWindow().setLayout(winWidth, android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
-        if (landscape) winX = 0;
-        else if (padVisible) winX = Math.max(0, (screen - winWidth) / 2);
+        if (landscape) {
+            winX = 0;
+        } else if (padVisible) {
+            winX = Math.max(0, (screen - winWidth) / 2);
+        } else {
+            // 方向键形态缩到右下角：右边留 12dp，纵向交给 moveWindow 贴底
+            winX = Math.max(0, screen - winWidth - (int) com.fongmi.android.tv.utils.ResUtil.dp2px(12));
+            winY = resources.getDisplayMetrics().heightPixels;
+        }
         binding.getRoot().post(() -> moveWindow(winX, winY, binding.getRoot().getHeight()));
     }
 
@@ -626,6 +737,11 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
     private void setupPad() {
         binding.pad.setBackground(null);
         binding.padShot.setBackground(null);
+        // 手动矩阵只按"算的时候"的尺寸生效：面板展开、折叠态切换会让 padShot 变宽变高，
+        // 尺寸变了必须按新尺寸重算，否则画面还按旧尺寸缩放并偏在一侧，点哪都错位
+        binding.padShot.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) redrawShotMatrix();
+        });
         binding.padShot.setOnTouchListener((view, event) -> {
             String target = Prefers.getString(KEY_TARGET, "");
             if (TextUtils.isEmpty(target) || binding.padShot.getWidth() <= 0 || binding.padShot.getHeight() <= 0) return false;
@@ -845,7 +961,17 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         binding.padHint.setVisibility(android.view.View.VISIBLE);
     }
 
-    /** 面板高度按远程画面的宽高比走，画面不拉伸，横向/纵向自动跟着变。 */
+    /** 用当前 drawable 和当前控件尺寸重算矩阵（尺寸变化、比例变化都走这里）。 */
+    private String lastSizeTag;
+
+    private void redrawShotMatrix() {
+        if (binding == null) return;
+        android.graphics.drawable.Drawable drawable = binding.padShot.getDrawable();
+        if (drawable instanceof android.graphics.drawable.BitmapDrawable) {
+            applyShotMatrix(((android.graphics.drawable.BitmapDrawable) drawable).getBitmap());
+        }
+    }
+
     /** 按当前是否旋转，给 ImageView 一个"旋转 90° + 等比缩放居中"的矩阵。 */
     private void applyShotMatrix(android.graphics.Bitmap bitmap) {
         if (binding == null) return;
@@ -855,11 +981,41 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         int bw = bitmap.getWidth();
         int bh = bitmap.getHeight();
         if (vw <= 0 || vh <= 0 || bw <= 0 || bh <= 0) return;
+        // 画面绘制用的就是 padShot 自己的宽高：它没铺满外层 pad 时，缩放和居中都会按偏小的尺寸算，
+        // 画面就整体偏在一侧。这里发现差值就强行铺满，并记一行实测尺寸便于核对。
+        int padW = binding.pad.getWidth();
+        int padH = binding.pad.getHeight();
+        boolean fixW = padW > vw + 4;
+        boolean fixH = padH > vh + 4;
+        if (fixW || fixH) {
+            android.view.ViewGroup.LayoutParams lp = view.getLayoutParams();
+            if (lp != null) {
+                boolean changed = false;
+                if (fixW && lp.width != android.view.ViewGroup.LayoutParams.MATCH_PARENT) {
+                    lp.width = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+                    changed = true;
+                }
+                if (fixH && lp.height != android.view.ViewGroup.LayoutParams.MATCH_PARENT) {
+                    lp.height = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+                    changed = true;
+                }
+                if (changed) view.setLayoutParams(lp);
+            }
+        }
+        String sizeTag = vw + "x" + vh + "/pad" + padW + "x" + padH + "/root" + binding.getRoot().getWidth() + "x" + binding.getRoot().getHeight();
+        if (!sizeTag.equals(lastSizeTag)) {
+            lastSizeTag = sizeTag;
+            com.github.catvod.crawler.DebugLogStore.add("voice", "画面尺寸 view=" + sizeTag + " 帧=" + bw + "x" + bh);
+        }
         if (!padRotate()) {
             view.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
             view.setImageMatrix(null);
             return;
         }
+        // MATRIX 模式不会自己重置 drawable 边界：之前按 fitCenter 铺过一次的旧边界还在，
+        // 矩阵却按原始帧尺寸算，旋转后的画面就会整体偏移。这里先把边界钉回帧尺寸。
+        android.graphics.drawable.Drawable drawable = view.getDrawable();
+        if (drawable != null) drawable.setBounds(0, 0, bw, bh);
         view.setScaleType(android.widget.ImageView.ScaleType.MATRIX);
         float scale = Math.min(vw / (float) bh, vh / (float) bw);
         android.graphics.Matrix matrix = new android.graphics.Matrix();
@@ -879,6 +1035,7 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
         }
     }
 
+    /** 面板高度按远程画面的宽高比走，画面不拉伸，横向/纵向自动跟着变。 */
     private void applyPadRatio(int width, int height) {
         if (binding == null) return;
         android.view.ViewGroup.LayoutParams padParams = binding.pad.getLayoutParams();
@@ -907,7 +1064,7 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
     private Frame shot(String target) {
         HttpURLConnection connection = null;
         try {
-            String url = target + "/voice?cmd=shot" + selfParam(target) + (TextUtils.isEmpty(token(target)) ? "" : "&token=" + token(target));
+            String url = target + "/voice?cmd=shot" + selfParam(target) + deviceParam(target) + (TextUtils.isEmpty(token(target)) ? "" : "&token=" + token(target));
             connection = (HttpURLConnection) new URL(url).openConnection();
             connection.setUseCaches(false);
             connection.setConnectTimeout(1200);
@@ -1084,7 +1241,15 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
 
     private String token(String target) {
         if (isLocal(target)) return ServerToken.get();
+        // 局域网配对各下发的语音令牌优先：配对过的设备直接发指令，不再弹“允许语音控制”。
+        String paired = VoicePairTokens.get(target);
+        if (!TextUtils.isEmpty(paired)) return paired;
         return tokenOf(target);
+    }
+
+    /** 非本机请求带上本机设备号，服务端据此找到该设备被配对时下发的语音令牌。 */
+    private String deviceParam(String target) {
+        return isLocal(target) ? "" : "&device=" + Device.identityUuid();
     }
 
     // ---------------------------------------------------------------- 设备库
@@ -1176,6 +1341,11 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
     }
 
     // ---------------------------------------------------------------- 配对
+
+    /** 新版接收端在 401 里带这个原因：该机还没在「局域网控制授权」里配对，引导用户去对端配对即可。 */
+    private boolean needsLanPairing(Result result) {
+        return result != null && result.reason != null && result.reason.contains("pair-required");
+    }
 
     /** 电视端弹确认框，用户同意后把令牌交回来并重发一次刚才的命令。 */
     private void pair(String target, String text) {
@@ -1440,7 +1610,8 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
 
     // ---------------------------------------------------------------- 网络
 
-    private record Result(int code, String body) {
+    /** @param reason 服务端在响应头里给出的附加原因（目前用于“尚未配对，需要去对端授权”）。 */
+    private record Result(int code, String body, String reason) {
     }
 
     /** 探活用：连接 900ms、读取 1200ms 就够，离线的设备立刻失败，不拖着自动切换。 */
@@ -1455,7 +1626,7 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
     private Result request(String base, String query, String token, int connectMs, int readMs) {
         HttpURLConnection connection = null;
         try {
-            String url = base + "/voice?" + query + (TextUtils.isEmpty(token) ? "" : "&token=" + token);
+            String url = base + "/voice?" + query + deviceParam(base) + (TextUtils.isEmpty(token) ? "" : "&token=" + token);
             connection = (HttpURLConnection) new URL(url).openConnection();
             connection.setConnectTimeout(connectMs);
             connection.setReadTimeout(readMs);
@@ -1463,9 +1634,10 @@ public class VoiceControlDialog extends DialogFragment implements NsdDeviceDisco
             int code = connection.getResponseCode();
             InputStream stream = code >= 200 && code < 300 ? connection.getInputStream() : connection.getErrorStream();
             String body = stream == null ? "" : read(stream);
-            return new Result(code, body);
+            String reason = connection.getHeaderField("X-WebHtv-Voice-Reason");
+            return new Result(code, body, reason == null ? "" : reason.trim());
         } catch (Exception e) {
-            return new Result(-1, e.getMessage());
+            return new Result(-1, e.getMessage(), "");
         } finally {
             if (connection != null) connection.disconnect();
         }

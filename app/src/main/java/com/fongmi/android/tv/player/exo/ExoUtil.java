@@ -91,6 +91,7 @@ import com.github.catvod.crawler.SpiderDebug;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -111,6 +112,28 @@ public class ExoUtil {
     private static final int FFMPEG_LOWRES_HALF = 1;
     private static volatile EnhancedVideoProfile enhancedVideoProfile;
     private static volatile ExoPlaybackCapability.Report playbackCapabilityReport;
+
+    /** 选轨约束模式：AUTO=按屏幕能力；OFF=完全解除自设约束；DECODER=按解码器自报能力（旧行为）。 */
+    public static final int CONSTRAINT_AUTO = 0;
+    public static final int CONSTRAINT_OFF = 1;
+    public static final int CONSTRAINT_DECODER = 2;
+    private static volatile int sessionConstraintMode = CONSTRAINT_AUTO;
+
+    public static void setSessionConstraintMode(int mode) {
+        sessionConstraintMode = mode;
+    }
+
+    public static int getSessionConstraintMode() {
+        return sessionConstraintMode;
+    }
+
+    public static void resetSessionConstraintMode() {
+        sessionConstraintMode = CONSTRAINT_AUTO;
+    }
+
+    public static String describeConstraintMode(int mode) {
+        return mode == CONSTRAINT_OFF ? "off" : mode == CONSTRAINT_DECODER ? "decoder" : "screen";
+    }
 
     public static void setPlayerView(PlayerView view) {
         view.setRender(PlayerSetting.getRender());
@@ -353,7 +376,8 @@ public class ExoUtil {
     public static MediaItem getMediaItem(PlaySpec spec, int decode, String mediaId) {
         MediaItem.Builder builder = new MediaItem.Builder().setUri(spec.getUri());
         builder.setSubtitleConfigurations(buildSubtitleConfigs(spec.getSubs()));
-        builder.setDrmConfiguration(buildDrmConfig(spec.getDrm()));
+        // 本机解密路径：明文由数据源层还原，播放层不再挂任何 DRM 会话
+        if (!spec.isCencLocal()) builder.setDrmConfiguration(buildDrmConfig(spec.getDrm()));
         builder.setRequestMetadata(buildRequestMetadata(spec));
         builder.setMediaMetadata(spec.getMetadata());
         builder.setAdblock(Setting.isAdblock() && HlsRuleConfig.isLegacyFallbackEnabled());
@@ -362,6 +386,14 @@ public class ExoUtil {
         builder.setMediaId(mediaId == null || mediaId.isEmpty() ? spec.getKey() : mediaId);
         builder.setDecode(decode);
         return builder.build();
+    }
+
+    public static MediaSource createQueuedVodSource(MediaItem item) {
+        return createQueuedVodSource(item, null);
+    }
+
+    public static MediaSource createQueuedVodSource(MediaItem item, @Nullable ExoAssSession assSession) {
+        return buildMediaSourceFactory(new ExoDolbyVisionPlaybackState(), assSession).createMediaSource(item);
     }
 
     public static String getMimeType(int errorCode) {
@@ -373,7 +405,8 @@ public class ExoUtil {
     public static Map<String, String> extractHeaders(MediaItem item) {
         Bundle extras = item.requestMetadata.extras;
         if (extras == null) return new HashMap<>();
-        return extras.keySet().stream().filter(key -> extras.getString(key) != null).collect(Collectors.toMap(key -> key, extras::getString));
+        return extras.keySet().stream().filter(key -> !NextEpisodePreload.STARTUP_CACHE_EXTRA.equals(key)
+                && !com.fongmi.android.tv.api.SiteApi.PREPARED_TRANSPORT.equals(key) && extras.getString(key) != null).collect(Collectors.toMap(key -> key, extras::getString));
     }
 
     /**
@@ -479,10 +512,16 @@ public class ExoUtil {
         ExoTunnelingPolicy.Decision tunneling = getTunnelingDecision(decode, tunnelingFallbackAttempted);
         builder.setTunnelingEnabled(tunneling.enabled());
         if (SpiderDebug.isEnabled()) SpiderDebug.log("exo-tunnel", "requested=%s enabled=%s reason=%s decode=%d render=%d lut=%s fallback=%s", PlayerSetting.isTunnel(), tunneling.enabled(), tunneling.reason(), decode, PlayerSetting.getRender(), LutSetting.isEnabled(), tunnelingFallbackAttempted);
-        if (PlaybackPerformanceSetting.isTrackLimitEnabled()) {
+        boolean limitsEnabled = PlaybackPerformanceSetting.isTrackLimitEnabled()
+                && sessionConstraintMode != CONSTRAINT_OFF;
+        if (limitsEnabled) {
             applyEnhancedVideoProfile(builder, getEnhancedVideoProfile(decode));
         } else {
             builder.setForceHighestSupportedBitrate(true);
+            if (SpiderDebug.isEnabled()) {
+                SpiderDebug.log("exo-video-limit", "mode=off size=unbounded setting=%s session=%s",
+                        PlaybackPerformanceSetting.isTrackLimitEnabled(), describeConstraintMode(sessionConstraintMode));
+            }
         }
         trackSelector.setParameters(builder.build());
         return trackSelector;
@@ -518,8 +557,38 @@ public class ExoUtil {
     }
 
     private static void applyEnhancedVideoProfile(DefaultTrackSelector.Parameters.Builder builder, EnhancedVideoProfile profile) {
+        // 实测机型（Redmi 8A / Android 10）把该机 HEVC 硬解自报成 1280x720@30，
+        // 1922x1080 的片源因此被判成超出约束；同一台机器上别的播放器能硬解 1080p。
+        // 因此默认按屏幕能力取上限，另留「完全解除」和「按解码器自报」两档用于定位。
+        DisplayProfile display = getDisplayProfile(App.get());
+        int mode = sessionConstraintMode;
+        int width;
+        int height;
+        int frameRate;
+        String reason;
+        if (mode == CONSTRAINT_DECODER) {
+            width = profile.width();
+            height = profile.height();
+            frameRate = Math.max(1, profile.frameRate());
+            reason = "decoder-reported";
+        } else {
+            int longSide = Math.max(Math.max(display.width(), display.height()), 1920);
+            width = longSide;
+            height = longSide;
+            frameRate = display.currentRefreshRate() > 0
+                    ? Math.max(30, Math.round(display.currentRefreshRate()))
+                    : 60;
+            reason = "screen-capability";
+        }
+        if (SpiderDebug.isEnabled()) {
+            SpiderDebug.log("exo-video-limit",
+                    "mode=%s size=%dx%d@%d bitrate=%d decoder=%dx%d@%d screen=%dx%d@%.2f reason=%s",
+                    describeConstraintMode(mode), width, height, frameRate, profile.maxVideoBitrate(),
+                    profile.width(), profile.height(), profile.frameRate(),
+                    display.width(), display.height(), display.currentRefreshRate(), reason);
+        }
         applyVideoLimit(builder, new ExoAutomaticVideoConstraintPolicy.Limit(
-                profile.width(), profile.height(), profile.frameRate(), profile.maxVideoBitrate()));
+                width, height, frameRate, profile.maxVideoBitrate()));
     }
 
     private static void applyVideoLimit(
@@ -583,7 +652,54 @@ public class ExoUtil {
         ExoPlaybackCapability.DecoderCapability decoderCapability = new ExoPlaybackCapability.DecoderCapability(codec.name(), MediaFormat.MIMETYPE_VIDEO_HEVC, codec.profile().width(), codec.profile().height(), codec.profile().frameRate(), codec.profile().bitrate(), codec.profile().maxVideoBitrate(), codec.supported(), codec.performancePoint());
         ExoPlaybackCapability.Report report = ExoPlaybackCapability.Report.deviceOnly(displayCapability, decoderCapability);
         if (SpiderDebug.isEnabled()) SpiderDebug.log("exo-capability", "display=max%dx%d current=%dx%d@%.3f decoder=%s %s", display.width(), display.height(), display.currentWidth(), display.currentHeight(), display.currentRefreshRate(), codec.name(), codec.profileText());
+        logVideoDecoderCandidates();
         return report;
+    }
+
+    /**
+     * 把平台声明的每个 HEVC 解码器与真实能力逐条打印，用于判定「上报能力 ≠ 实际能力」：
+     * 片源是 1922x1080@30，任何一条 width/height/fps/alignment 不满足都可能让初始化报 -49999。
+     */
+    private static void logVideoDecoderCandidates() {
+        if (!SpiderDebug.isEnabled()) return;
+        try {
+            for (android.media.MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+                if (info.isEncoder()) continue;
+                android.media.MediaCodecInfo.VideoCapabilities caps = getVideoCapabilities(info, MediaFormat.MIMETYPE_VIDEO_HEVC);
+                if (caps == null) continue;
+                SpiderDebug.log("exo-codec-list",
+                        "%s hw=%s levels=[%s] width=%s height=%s fps=%s align=%dx%d bitrate=%s 1920x1080=%s 1080p30=%s 1922x1080p30=%s",
+                        info.getName(), isHardwareCodec(info), describeProfileLevels(info, MediaFormat.MIMETYPE_VIDEO_HEVC),
+                        caps.getSupportedWidths(), caps.getSupportedHeights(), caps.getSupportedFrameRates(),
+                        caps.getWidthAlignment(), caps.getHeightAlignment(), caps.getBitrateRange(),
+                        supportsSize(caps, 1920, 1080), supportsRate(caps, 1920, 1080, 30),
+                        supportsRate(caps, 1922, 1080, 30));
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String describeProfileLevels(android.media.MediaCodecInfo info, String mime) {
+        try {
+            android.media.MediaCodecInfo.CodecCapabilities capabilities = info.getCapabilitiesForType(mime);
+            if (capabilities == null || capabilities.profileLevels == null) return "";
+            StringBuilder builder = new StringBuilder();
+            for (android.media.MediaCodecInfo.CodecProfileLevel level : capabilities.profileLevels) {
+                if (builder.length() > 0) builder.append(',');
+                builder.append(level.profile).append('/').append(level.level);
+            }
+            return builder.toString();
+        } catch (Throwable error) {
+            return "unavailable:" + error.getClass().getSimpleName();
+        }
+    }
+
+    private static boolean supportsRate(android.media.MediaCodecInfo.VideoCapabilities caps, int width, int height, double frameRate) {
+        try {
+            return caps.areSizeAndRateSupported(width, height, frameRate);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static CodecVideoProfile toCodecVideoProfile(ExoPlaybackCapability.DecoderCapability decoder) {
@@ -921,7 +1037,7 @@ public class ExoUtil {
                 decoderRuntimeSession,
                 decoderOutput,
                 frameSchedulingDecision,
-                dolbyVisionPlaybackState, diagnostics) {
+                dolbyVisionPlaybackState, diagnostics, directPolicy) {
             @Override
             protected AudioSink buildAudioSink(@NonNull Context context, boolean enableFloatOutput, boolean enableAudioOutputPlaybackParams) {
                 return ExoUtil.buildAudioSink(
@@ -1088,30 +1204,57 @@ public class ExoUtil {
     }
 
     private static MediaItem.RequestMetadata buildRequestMetadata(PlaySpec spec) {
-        return new MediaItem.RequestMetadata.Builder().setMediaUri(spec.getUri()).setExtras(PlayerHelper.toBundle(spec.getHeaders())).build();
+        Bundle extras = PlayerHelper.toBundle(spec.getHeaders());
+        if (com.fongmi.android.tv.api.SiteApi.usesPreparedTransport(spec.getParseResult())) {
+            if (extras == null) extras = new Bundle();
+            extras.putBoolean(com.fongmi.android.tv.api.SiteApi.PREPARED_TRANSPORT, true);
+        }
+        return new MediaItem.RequestMetadata.Builder().setMediaUri(spec.getUri()).setExtras(extras).build();
     }
 
     private static List<MediaItem.SubtitleConfiguration> buildSubtitleConfigs(List<Sub> subs) {
         List<MediaItem.SubtitleConfiguration> configs = new ArrayList<>();
-        if (subs != null) for (Sub sub : subs) configs.add(buildSubConfig(sub, configs.size()));
+        if (subs == null) return configs;
+        for (Sub sub : subs) {
+            if (sub == null || sub.getUrl().isEmpty()) continue;
+            configs.add(buildSubConfig(sub, configs.size()));
+        }
         return configs;
     }
 
     private static MediaItem.SubtitleConfiguration buildSubConfig(Sub sub, int index) {
-        MediaItem.SubtitleConfiguration.Builder builder = new MediaItem.SubtitleConfiguration.Builder(Uri.parse(UrlUtil.convert(sub.getUrl())))
-                .setLabel(sub.getName()).setMimeType(sub.getFormat()).setSelectionFlags(sub.getFlag()).setLanguage(sub.getLang());
-        if (MimeTypes.TEXT_SSA.equals(sub.getFormat()))
+        String url = sub.getUrl();
+        String mimeType = sub.getFormat();
+        if (mimeType.isEmpty()) mimeType = inferExternalSubtitleMimeType(url);
+        MediaItem.SubtitleConfiguration.Builder builder = new MediaItem.SubtitleConfiguration.Builder(Uri.parse(UrlUtil.convert(url)))
+                .setLabel(sub.getName()).setMimeType(mimeType).setSelectionFlags(sub.getFlag()).setLanguage(sub.getLang());
+        if (MimeTypes.TEXT_SSA.equals(mimeType))
             builder.setId(AssInput.EXTERNAL_ID_PREFIX + index);
         return builder.build();
     }
 
+    private static String inferExternalSubtitleMimeType(String url) {
+        String path = Uri.parse(url).getPath();
+        if (path == null) return "";
+        String lowerPath = path.toLowerCase(Locale.ROOT);
+        if (lowerPath.endsWith(".ass") || lowerPath.endsWith(".ssa")) return MimeTypes.TEXT_SSA;
+        if (lowerPath.endsWith(".srt")) return MimeTypes.APPLICATION_SUBRIP;
+        if (lowerPath.endsWith(".vtt")) return MimeTypes.TEXT_VTT;
+        return "";
+    }
+
     private static MediaItem.DrmConfiguration buildDrmConfig(Drm drm) {
-        return drm == null ? null : new MediaItem.DrmConfiguration.Builder(drm.getUUID()).setMultiSession(!C.CLEARKEY_UUID.equals(drm.getUUID())).setForceDefaultLicenseUri(drm.isForceKey()).setLicenseRequestHeaders(drm.getHeader()).setLicenseUri(drm.getKey()).build();
+        if (drm == null) return null;
+        // 这里把源给出的 DRM 声明原样记下来：出问题时才能区分是源没给密钥、密钥形态不对，
+        // 还是设备/播放层这一侧的问题。密钥本体不落日志，只记长度。
+        if (SpiderDebug.isEnabled()) SpiderDebug.log("player", "drm config type=%s scheme=%s forceKey=%s keyLen=%d header=%s", drm.getType(), drm.getUUID(), drm.isForceKey(), drm.getKey() == null ? 0 : drm.getKey().length(), drm.getHeader() == null ? "-" : drm.getHeader().keySet());
+        return new MediaItem.DrmConfiguration.Builder(drm.getUUID()).setMultiSession(!C.CLEARKEY_UUID.equals(drm.getUUID())).setForceDefaultLicenseUri(drm.isForceKey()).setLicenseRequestHeaders(drm.getHeader()).setLicenseUri(drm.getKey()).build();
     }
 
     private static class FfmpegRenderersFactory extends DefaultRenderersFactory {
 
         @Nullable private final ExoDiagnosticCollector diagnostics;
+        private final ExoCompressedAudioDirectPolicy directPolicy;
         private final int audioRenderMode;
         private final int videoRenderMode;
         private final boolean audioPrefer;
@@ -1137,9 +1280,11 @@ public class ExoUtil {
                         frameSchedulingDecision,
                 @Nullable ExoDolbyVisionPlaybackState
                         dolbyVisionPlaybackState,
-                @Nullable ExoDiagnosticCollector diagnostics) {
+                @Nullable ExoDiagnosticCollector diagnostics,
+                ExoCompressedAudioDirectPolicy directPolicy) {
             super(context);
             this.diagnostics = diagnostics;
+            this.directPolicy = directPolicy;
             this.audioRenderMode = audioRenderMode;
             this.videoRenderMode = videoRenderMode;
             this.audioPrefer = audioPrefer;
@@ -1164,9 +1309,16 @@ public class ExoUtil {
             if (diagnostics != null) audioCodecSelector = ExoDiagnosticCodecAdapter.selector(audioCodecSelector, diagnostics, "audio-hardware-first / ALAC-FFmpeg-policy");
             // Audio fallback is part of the playback contract. It only runs
             // after decoder initialization fails and does not affect buffers.
+            int firstAudioRenderer = out.size();
             super.buildAudioRenderers(context, audioRenderMode,
                     audioCodecSelector, true, audioSink, eventHandler,
                     eventListener, out);
+            for (int i = firstAudioRenderer; i < out.size(); i++) {
+                if (out.get(i) instanceof MediaCodecAudioRenderer) {
+                    out.set(i, new ExoSpeedAudioRenderer(context, getCodecAdapterFactory(),
+                            audioCodecSelector, true, eventHandler, eventListener, audioSink, directPolicy));
+                }
+            }
             if (audioRenderMode == EXTENSION_RENDERER_MODE_OFF) return;
             try {
                 out.add(getExtensionRendererIndex(audioRenderMode, audioPrefer, out), new CompatFfmpegAudioRenderer(context, eventHandler, eventListener, audioSink, softVideoTune));
@@ -1272,7 +1424,20 @@ public class ExoUtil {
                 // the switch off the list stays hardware-only, the track is reported
                 // unsupported, and the OSD tells the user to switch manually instead
                 // of letting a software decoder frame under a hard-decode label.
-                return hardwareInfos.isEmpty() && PlaybackPerformanceSetting.isDecoderFallbackEnabled() ? infos : hardwareInfos;
+                if (hardwareInfos.isEmpty()) {
+                    return PlaybackPerformanceSetting.isDecoderFallbackEnabled() ? infos : hardwareInfos;
+                }
+                if (!PlaybackPerformanceSetting.isDecoderFallbackEnabled() || hardwareInfos.size() == infos.size()) {
+                    return hardwareInfos;
+                }
+                // 硬解仍排在最前；平台软件解码器只作为媒体层的最后兜底候选追加在尾部，
+                // 这样首个硬解候选初始化失败时还能继续试下一个，而不是直接整机切软解。
+                List<MediaCodecInfo> ordered = new ArrayList<>(infos.size());
+                ordered.addAll(hardwareInfos);
+                for (MediaCodecInfo info : infos) {
+                    if (!hardwareInfos.contains(info)) ordered.add(info);
+                }
+                return ordered;
             };
         }
 

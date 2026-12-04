@@ -24,6 +24,7 @@ import com.fongmi.android.tv.bean.Style;
 import com.fongmi.android.tv.event.ConfigEvent;
 import com.fongmi.android.tv.event.RefreshEvent;
 import com.fongmi.android.tv.impl.Callback;
+import com.fongmi.android.tv.server.Server;
 import com.fongmi.android.tv.setting.CustomCspSetting;
 import com.fongmi.android.tv.setting.InterfaceFailoverPolicy;
 import com.fongmi.android.tv.setting.InterfaceFailoverState;
@@ -75,6 +76,11 @@ public class VodConfig extends BaseConfig {
     private List<Parse> parses;
     private volatile FailoverRound failoverRound;
     private volatile AlertDialog failoverDialog;
+    /** 上一次真正加载成功的接口，失败时用它把站点装回来。 */
+    private volatile Config lastGood;
+    /** 本进程内加载失败过的接口地址：投屏不再反复尝试切过去，避免每次投屏都闪一下再回滚。 */
+    private static final Set<String> failedSources = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private volatile boolean restoring;
 
     public static VodConfig get() {
         return Loader.INSTANCE;
@@ -115,6 +121,8 @@ public class VodConfig extends BaseConfig {
 
     private void startNewLoad(Config config, Callback callback, String reason) {
         abandonFailover();
+        // 新的加载请求会取消上一次还在跑的回滚，闸门跟着复位，否则一次被取消的回滚会永久禁用回滚。
+        restoring = false;
         clear(reason).config(config);
         super.load(callback);
     }
@@ -292,8 +300,49 @@ public class VodConfig extends BaseConfig {
     @Override
     protected void onLoadSuccess() {
         if (isOriginPrivateLoad()) return;
+        Config loaded = getConfig();
+        if (loaded != null && !TextUtils.isEmpty(loaded.getUrl())) {
+            lastGood = loaded;
+            failedSources.remove(normalizeConfigUrl(loaded.getUrl()));
+        }
         CspWarmup.schedule("vod-config-loaded");
         InterfaceAdRuleLearningService.schedule(getConfig().getDesc(), getConfig().getUrl(), getAds(), getRules());
+    }
+
+    /**
+     * 新接口加载失败时把上一份已成功的接口装回来。
+     *
+     * <p>{@link #startNewLoad} 是「先 clear 再加载」：clear 立刻把 sites、BaseLoader 清空，
+     * 只有新接口加载成功才会重新填充。所以任何一次加载失败都会把界面留在空站点状态
+     * （实测：投屏触发重载、21ms 内失败、首页变成"这里什么也没有"，重启才恢复）。
+     * 失败后回滚到上一份可用接口，失败提示照常给用户，但本机不再被清空。
+     */
+    private boolean restoreLastGood(Config failed, Runnable onRestored, Runnable onFailed) {
+        Config good = lastGood;
+        // restoring 本身就是防重入的闸门：回滚这一次如果也失败，不能再触发下一次回滚，否则会自激。
+        if (restoring) return false;
+        if (good == null || TextUtils.isEmpty(good.getUrl())) return false;
+        restoring = true;
+        Config target = good;
+        SpiderDebug.log("config", "接口加载失败，回滚上一份可用的接口 url=%s failed=%s",
+                target.getUrl(), failed == null ? "" : failed.getUrl());
+        App.post(() -> {
+            clear("vod-config-restore").config(target);
+            load(new Callback() {
+                @Override
+                public void success() {
+                    restoring = false;
+                    if (onRestored != null) onRestored.run();
+                }
+
+                @Override
+                public void error(String msg) {
+                    restoring = false;
+                    if (onFailed != null) onFailed.run();
+                }
+            });
+        });
+        return true;
     }
 
     private void checkJson(Config config, JsonObject object, String globalSpider) throws Throwable {
@@ -328,7 +377,16 @@ public class VodConfig extends BaseConfig {
         config.setDanmaku(Json.safeString(object, "danmaku"));
     }
 
+    /** 这条地址在本进程内加载失败过（成功加载过就会清掉）。 */
+    public static boolean failedBefore(String url) {
+        return !TextUtils.isEmpty(url) && failedSources.contains(normalizeConfigUrl(url));
+    }
+
     void onConfigFailure(Config config, Callback callback, Throwable error) {
+        if (config != null) {
+            String key = normalizeConfigUrl(config.getUrl());
+            if (!key.isEmpty()) failedSources.add(key);
+        }
         FailoverRound current = failoverRound;
         String message = Notify.getError(R.string.error_config_get, error);
         // 原源私有加载绝不接管当前配置的失败切换：加载失败就是 CONFIG_LOAD_FAILED。
@@ -344,7 +402,7 @@ public class VodConfig extends BaseConfig {
 
         int mode = Setting.getInterfaceFailoverMode();
         if (!InterfaceFailoverPolicy.shouldFailover(mode)) {
-            App.post(() -> callback.error(message));
+            deliverFailure(config, callback, message);
             return;
         }
 
@@ -357,7 +415,7 @@ public class VodConfig extends BaseConfig {
             remaining.add(copyWithUrl(config, address));
         }
         if (remaining.isEmpty()) {
-            App.post(() -> callback.error(message));
+            deliverFailure(config, callback, message);
             return;
         }
 
@@ -523,7 +581,30 @@ public class VodConfig extends BaseConfig {
         failoverRound = null;
         super.postEvent();
         ConfigEvent.vod();
-        round.callback.error(errorMessage(message));
+        String text = errorMessage(message);
+        round.callback.error(restoreLastGood(round.origin, null, null) ? restored(text) : text);
+    }
+
+    /**
+     * 失败提示统一出口：能回滚就先装回上一份接口，回滚成功则回调 success。
+     *
+     * <p>回滚成功意味着本机配置已经回到可用状态，对调用方就是“可以继续用当前接口干活”，
+     * 所以给 success 而不是 error——投屏正是靠这一点在切换失败后退回原接口继续播放。
+     * 回滚也失败时没有可用接口，才把错误交给调用方。
+     */
+    private void deliverFailure(Config config, Callback callback, String message) {
+        String text = restored(message);
+        boolean rolled = restoreLastGood(config,
+                () -> App.post(() -> {
+                    Notify.show(text);
+                    callback.success();
+                }),
+                () -> App.post(() -> callback.error(message)));
+        if (!rolled) App.post(() -> callback.error(message));
+    }
+
+    private static String restored(String message) {
+        return ResUtil.getString(R.string.error_config_restored, message);
     }
 
     private String errorMessage(String message) {
@@ -611,15 +692,24 @@ public class VodConfig extends BaseConfig {
     }
 
     private void initSites(Config config, String globalSpider, JsonObject object) {
-        String spider = TextUtils.isEmpty(globalSpider) ? UrlUtil.convert("./jars/XBPQ.jar") : globalSpider;
-        BaseLoader.get().parseJar(spider, true);
+        String spider = TextUtils.isEmpty(globalSpider) ? xbpqJar() : globalSpider;
+        if (TextUtils.isEmpty(spider)) {
+            SpiderDebug.log("config-sites", "site init aborted: xbpq jar url unavailable");
+        } else {
+            BaseLoader.get().parseJar(spider, true);
+        }
         List<Site> sites = new ArrayList<>();
         if (Setting.isSourceAllowed(Setting.SOURCE_VOD_URL)) {
             sites.addAll(Json.safeListElement(object, "sites").stream().map(e -> Site.objectFrom(e, spider)).distinct().collect(Collectors.toCollection(ArrayList::new)));
         }
-        List<Site> fileSites = loadFileSites(XBPQ_JAR);
+        List<Site> fileSites = loadFileSites(spider);
+        SpiderDebug.log("config-sites", "file-sites built=%s jsonAllowed=%s mask=%s", String.valueOf(fileSites.size()), String.valueOf(Setting.isSourceAllowed(Setting.SOURCE_SITES_JSON)), String.valueOf(Setting.getSourceBlockMask()));
         sites.addAll(0, fileSites);
         setSites(sites);
+        String _pq = String.valueOf(sites.stream().filter(it -> it.getName().endsWith("| PQ")).count());
+        String _js = String.valueOf(sites.stream().filter(it -> it.getName().endsWith("| JS")).count());
+        String _py = String.valueOf(sites.stream().filter(it -> it.getName().endsWith("| PY")).count());
+        SpiderDebug.log("config-sites", "total=%s pq=%s js=%s py=%s vodUrl=%s jsonDir=%s", String.valueOf(sites.size()), _pq, _js, _py, String.valueOf(Setting.isSourceAllowed(Setting.SOURCE_VOD_URL)), String.valueOf(new File(CLAN_ROOT + "sites-json").isDirectory()));
         Map<String, Site> items = Site.findAll().stream().collect(Collectors.toMap(Site::getKey, Function.identity()));
         getSites().forEach(site -> site.sync(items.get(site.getKey())));
         CustomCspSetting.Result custom = CustomCspSetting.inject(getSites());
@@ -761,49 +851,101 @@ public class VodConfig extends BaseConfig {
     // ==================== 文件站点加载器 ====================
 
     private static final String CLAN_ROOT = Path.root() + "/tvbox/";
-    private static final String XBPQ_JAR = UrlUtil.convert("./jars/XBPQ.jar");
+    /** XBPQ.jar 的引用保持原始写法：**不在类初始化时**转换成 http 地址。
+     * 早前写成 static final = UrlUtil.convert(...)，求值时机落在"本地服务端口还没绑上"的窗口，
+     * 结果被永久固化成 http://127.0.0.1:-1/file/...，parseJar 请求时抛 Invalid URL port: "-1"，
+     * json 分支整段异常、PQ 站点整批归零。现在改成每次用之前现算。 */
+    private static final String XBPQ_JAR = "./jars/XBPQ.jar";
+
+    /** 本地文件必须经本地 HTTP 服务读取（直读 /storage 会被分区存储权限挡住），
+     *  所以转换前先把端口同步等到就绪，绝不允许拼出 : -1 的坏地址。 */
+    private static String serveUrl(String url) {
+        if (!Server.get().awaitReady(2000)) SpiderDebug.log("config-sites", "url convert without port url=%s", url);
+        return UrlUtil.convert(url);
+    }
+
+    private static String xbpqJar() {
+        File local = new File(CLAN_ROOT + "jars/XBPQ.jar");
+        if (local.exists()) return serveUrl("./jars/XBPQ.jar");
+        SpiderDebug.log("config-sites", "pq warn reason=no-local-jar path=%s", local.getAbsolutePath());
+        return null;
+    }
 
     private List<Site> loadFileSites(String globalSpider) {
         List<Site> result = new ArrayList<>();
         if (Setting.isSourceAllowed(Setting.SOURCE_SITES_JSON)) {
-            try { result.addAll(loadXbpqSites(globalSpider)); } catch (Throwable ignored) {}
+            try { result.addAll(loadXbpqSites(globalSpider)); } catch (Throwable e) { logFileSites("json", e); }
         }
         if (Setting.isSourceAllowed(Setting.SOURCE_SITES_JS)) {
-            try { result.addAll(loadJsSites(globalSpider)); } catch (Throwable ignored) {}
+            try { result.addAll(loadJsSites(globalSpider)); } catch (Throwable e) { logFileSites("js", e); }
         }
         if (Setting.isSourceAllowed(Setting.SOURCE_SITES_PY)) {
-            try { result.addAll(loadPySites(globalSpider)); } catch (Throwable ignored) {}
+            try { result.addAll(loadPySites(globalSpider)); } catch (Throwable e) { logFileSites("py", e); }
         }
         if (Setting.isIdjSitesEnabled()) {
-            try { result.addAll(IdjPluginStore.sites(globalSpider)); } catch (Throwable ignored) {}
+            try { result.addAll(IdjPluginStore.sites(globalSpider)); } catch (Throwable e) { logFileSites("idj", e); }
         }
         if (Setting.isSourceAllowed(Setting.SOURCE_SITES_RAW)) {
-            try { result.addAll(loadRawSites(globalSpider)); } catch (Throwable ignored) {}
+            try { result.addAll(loadRawSites(globalSpider)); } catch (Throwable e) { logFileSites("raw", e); }
         }
         return result;
+    }
+
+    /** 文件源分支以前一律静默丢弃异常，PQ 站点整批消失时无从判断；这里把来源与异常原文留痕。 */
+    private static void logFileSites(String branch, Throwable e) {
+        Throwable cause = e.getCause() == null ? e : e.getCause();
+        SpiderDebug.log("config-sites", "file-sites error branch=%s type=%s msg=%s", branch, cause.getClass().getSimpleName(), String.valueOf(cause.getMessage()));
+        SpiderDebug.log("config-sites", e);
     }
 
     private List<Site> loadXbpqSites(String globalSpider) {
         File dir = new File(CLAN_ROOT + "sites-json");
         List<Site> result = new ArrayList<>();
-        if (!dir.exists() || !dir.isDirectory()) return result;
+        if (!dir.exists() || !dir.isDirectory()) {
+            SpiderDebug.log("config-sites", "pq skip reason=no-dir path=%s", dir.getAbsolutePath());
+            return result;
+        }
         List<File> files = listSorted(dir);
-        if (files.isEmpty()) return result;
-        // 本地 ./jars/XBPQ.jar 不存在时回退全局 spider（可为 http，由 parseJar 下载加载）；
-        // 注意 XBPQ_JAR 已被 convert 成 http 地址，本地是否存在必须看真实文件路径。
-        String jar = !new File(CLAN_ROOT + "jars/XBPQ.jar").exists() && !TextUtils.isEmpty(globalSpider) ? globalSpider : XBPQ_JAR;
+        if (files.isEmpty()) {
+            SpiderDebug.log("config-sites", "pq skip reason=empty-dir path=%s", dir.getAbsolutePath());
+            return result;
+        }
+        // jar 地址由调用方解析好传进来（本地文件走本地服务读，直读受分区存储限制）；
+        // 万一为空就现算一次，仍然为空说明本地 jar 缺失，逐个文件照建但运行时会失败，留日志。
+        boolean localJar = new File(CLAN_ROOT + "jars/XBPQ.jar").exists();
+        String jar = !TextUtils.isEmpty(globalSpider) ? globalSpider : xbpqJar();
+        if (TextUtils.isEmpty(jar)) {
+            // jar 地址都拿不到（本地 jar 缺失且没有全局 spider）：建出来的站点运行时也一定失败，直接留痕退出。
+            SpiderDebug.log("config-sites", "pq skip reason=no-jar files=%s dir=%s", String.valueOf(files.size()), dir.getAbsolutePath());
+            return result;
+        }
+        SpiderDebug.log("config-sites", "pq scan files=%s dir=%s localJar=%s jar=%s", String.valueOf(files.size()), dir.getAbsolutePath(), String.valueOf(localJar), jar);
         BaseLoader.get().parseJar(jar, true);
         for (File file : files) {
-            FileMeta meta = parseFileMeta(file.getName());
-            if (meta.name.isEmpty()) continue;
-            Site site = Site.get("XBPQ_" + file.getName() + "_file", meta.name);
-            site.setType(3);
-            site.setApi("csp_XBPQ");
-            site.setExt(UrlUtil.convert("clan://sites-json/" + file.getName()));
-            site.setJar(jar);
-            site.setName(meta.name + " | PQ");
-            meta.apply(site);
-            result.add(site);
+            try {
+                FileMeta meta = parseFileMeta(file.getName());
+                if (meta.name.isEmpty()) {
+                    SpiderDebug.log("config-sites", "pq skip name-empty file=%s", file.getName());
+                    continue;
+                }
+                Site site = Site.get("XBPQ_" + file.getName() + "_file", meta.name);
+                site.setType(3);
+                site.setApi("csp_XBPQ");
+                site.setExt(serveUrl("clan://sites-json/" + file.getName()));
+                site.setJar(jar);
+                site.setName(meta.name + " | PQ");
+                meta.apply(site);
+                result.add(site);
+            } catch (Throwable e) {
+                // 单个文件坏掉只丢它自己，不能像以前那样让整批 PQ 站点归零；异常原文与堆栈都留痕。
+                SpiderDebug.log("config-sites", "pq skip file=%s type=%s msg=%s", file.getName(), e.getClass().getSimpleName(), String.valueOf(e.getMessage()));
+                SpiderDebug.log("config-sites", e);
+            }
+        }
+        SpiderDebug.log("config-sites", "pq built=%s", String.valueOf(result.size()));
+        if (result.isEmpty()) {
+            // 目录里明明有文件却一个都没产出：说明整批走了同一处跳过/异常，这条必须能查到。
+            SpiderDebug.log("config-sites", "pq zero files=%s dir=%s", String.valueOf(files.size()), dir.getAbsolutePath());
         }
         return result;
     }
@@ -818,7 +960,7 @@ public class VodConfig extends BaseConfig {
             if (meta.name.isEmpty()) continue;
             Site site = Site.get("JS_" + file.getName() + "_file", meta.name);
             site.setType(3);
-            site.setApi(UrlUtil.convert("clan://sites-js/api/" + file.getName()));
+            site.setApi(serveUrl("clan://sites-js/api/" + file.getName()));
             site.setJar(globalSpider);
             site.setName(meta.name + " | JS");
             meta.apply(site);
@@ -837,7 +979,7 @@ public class VodConfig extends BaseConfig {
             if (meta.name.isEmpty()) continue;
             Site site = Site.get("PY_" + file.getName() + "_file", meta.name);
             site.setType(3);
-            site.setApi(UrlUtil.convert("clan://sites-py/" + file.getName()));
+            site.setApi(serveUrl("clan://sites-py/" + file.getName()));
             site.setJar(globalSpider);
             site.setName(meta.name + " | PY");
             meta.apply(site);

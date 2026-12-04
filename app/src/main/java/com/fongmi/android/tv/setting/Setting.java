@@ -92,7 +92,10 @@ public class Setting {
     public static final int INTRO_SKIP_KIND_INTRO = 1 << 1;
     public static final int INTRO_SKIP_KIND_OUTRO = 1 << 2;
     public static final int INTRO_SKIP_KIND_PREVIEW = 1 << 3;
-    public static final int INTRO_SKIP_KIND_ALL = INTRO_SKIP_KIND_RECAP | INTRO_SKIP_KIND_INTRO | INTRO_SKIP_KIND_OUTRO | INTRO_SKIP_KIND_PREVIEW;
+    public static final int INTRO_SKIP_KIND_POST_CREDITS = 1 << 4;
+    public static final int INTRO_SKIP_KIND_ADVERTISEMENT = 1 << 5;
+    public static final int INTRO_SKIP_KIND_INTERMISSION = 1 << 6;
+    public static final int INTRO_SKIP_KIND_ALL = INTRO_SKIP_KIND_RECAP | INTRO_SKIP_KIND_INTRO | INTRO_SKIP_KIND_OUTRO | INTRO_SKIP_KIND_PREVIEW | INTRO_SKIP_KIND_POST_CREDITS | INTRO_SKIP_KIND_ADVERTISEMENT | INTRO_SKIP_KIND_INTERMISSION;
     public static final int INTRO_SKIP_KIND_DEFAULT = INTRO_SKIP_KIND_RECAP | INTRO_SKIP_KIND_INTRO | INTRO_SKIP_KIND_OUTRO;
     public static final int DETAIL_INTERACTION_ORIGINAL = 1;
     public static final int DETAIL_THEME_CURRENT = DETAIL_STYLE_NATIVE;
@@ -858,6 +861,7 @@ public class Setting {
         ProxySetting.apply();
     }
 
+    /** SMB 局域网浏览入口是否可见（实验能力，默认关闭）。 */
     public static String getShellProxyRules() {
         return Prefers.getString("shell_proxy_rules");
     }
@@ -926,7 +930,38 @@ public class Setting {
 
     public static String getGithubProxy() {
         migrateLegacyGithubProxy();
+        migrateGithubProxyBuiltIns();
+        migrateGithubProxyRetired();
         return Prefers.getString("github_proxy", com.fongmi.android.tv.utils.GithubProxy.defaultSources());
+    }
+
+    /**
+     * 内置加速源补充后对老配置生效一次：只把缺的内置源补到末尾，保持用户现有顺序与生效源。
+     *
+     * <p>只跑一次（标记落盘），之后用户在界面里删掉的源不会再被补回来；名单里含自定义源的
+     * 用户完全不动，避免打乱他自己维护的清单。
+     */
+    private static synchronized void migrateGithubProxyBuiltIns() {
+        if (Prefers.getBoolean("github_proxy_builtin_v2", false)) return;
+        String current = Prefers.getString("github_proxy", "");
+        if (!current.isEmpty() && com.fongmi.android.tv.utils.GithubProxy.onlyBuiltIn(current)) {
+            putGithubProxy(com.fongmi.android.tv.utils.GithubProxy.addSources(current, com.fongmi.android.tv.utils.GithubProxy.defaultSources()));
+        }
+        Prefers.put("github_proxy_builtin_v2", true);
+    }
+
+    /**
+     * 内置清单里下线的代理，已经保存过的配置也一并剔除，
+     * 否则升级后的设备在「关于 - 加速源」里仍会看到这一条。
+     */
+    private static synchronized void migrateGithubProxyRetired() {
+        if (Prefers.getBoolean("github_proxy_builtin_v3", false)) return;
+        Prefers.put("github_proxy_builtin_v3", true);
+        String current = Prefers.getString("github_proxy", "");
+        if (current.isEmpty()) return;
+        String dropped = com.fongmi.android.tv.utils.GithubProxy.dropSource(current, "https://ghproxy.imciel.com/");
+        if (dropped.equals(current)) return;
+        putGithubProxy(dropped.isEmpty() ? com.fongmi.android.tv.utils.GithubProxy.defaultSources() : dropped);
     }
 
     public static void putGithubProxy(String value) {
@@ -1018,7 +1053,16 @@ public class Setting {
         return Prefers.getBoolean("adblock", true);
     }
 
-    public static void putAdblock(boolean adblock) {
+    public record AdblockPolicy(boolean enabled, long generation) { }
+
+    private static long adblockGeneration;
+
+    public static synchronized AdblockPolicy adblockPolicy() {
+        return new AdblockPolicy(isAdblock(), adblockGeneration);
+    }
+
+    public static synchronized void putAdblock(boolean adblock) {
+        if (isAdblock() != adblock) adblockGeneration++;
         Prefers.put("adblock", adblock);
     }
 
@@ -1538,6 +1582,18 @@ public class Setting {
         return isHistoryAggregationByTmdb();
     }
 
+    /**
+     * 首页布局：false = 原生（分类页 + 历史/推荐行），true = 定制（工具栏按钮行 + 自有列表）。
+     * 两套布局共用同一份「首页按钮」配置（显示项与排序）和同一套启动默认直达设置。
+     */
+    public static boolean isHomeClassicLayout() {
+        return Prefers.getBoolean("home_layout_classic", true);
+    }
+
+    public static void putHomeClassicLayout(boolean classic) {
+        Prefers.put("home_layout_classic", classic);
+    }
+
     public static boolean isHomeVodAutoLoad() {
         return Prefers.getBoolean("home_vod_auto_load", true);
     }
@@ -1718,8 +1774,9 @@ public class Setting {
     }
 
     /**
-     * 允许跳过的片段类型位掩码。默认回顾 + 片头 + 片尾，预告不默认开——预告在片尾之后，
-     * 跳掉它等于直接进下一集，属于更激进的行为，让用户自己选。
+     * 允许跳过的片段类型位掩码。默认回顾 + 片头 + 片尾；预告、彩蛋、广告、休息都不默认开——
+     * 前两者排在最末尾（跳掉等于直接进下一集），后两者依赖社区标注的准确度，
+     * 都属于更激进的行为，让用户自己选。
      */
     public static int getIntroSkipKinds() {
         return Prefers.getInt("intro_skip_kinds", INTRO_SKIP_KIND_DEFAULT);

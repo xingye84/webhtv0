@@ -250,6 +250,10 @@ private AudioHistory.Record audioHistoryRecord;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (com.fongmi.android.tv.utils.AppExitGuard.pending()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (SpiderDebug.isEnabled()) SpiderDebug.log("playback-lifecycle", "service startCommand action=%s flags=%d startId=%d %s", intent == null ? null : intent.getAction(), flags, startId, serviceState());
         if (intent != null) handleAction(intent.getAction());
         return super.onStartCommand(intent, flags, startId);
@@ -552,9 +556,17 @@ private AudioHistory.Record audioHistoryRecord;
         dispatchNavigate(NavigationCallback::onNext, 1);
     }
 
+    /**
+     * 上一集/下一集。
+     *
+     * <p>前台播放界面注册了导航回调时，一律交给它跑完整切集（就是控制栏上集/下集按钮的同一个
+     * {@code checkNext/checkPrev}）：改标题、挪焦点、写历史都由它做。只有没有界面（纯后台播放）
+     * 时才退回浏览树换条目——{@code navigateItem} 只换 mediaItem，界面上的标题和焦点都不动，
+     * 遥控器媒体键以前就是掉进了这条分支，看着像"切了但没反应"。
+     */
     private void dispatchNavigate(Consumer<NavigationCallback> action, int delta) {
         if (!isPlayerAvailable()) return;
-        if (hasNavigationCallback() && isNavigationOwner()) dispatch(action);
+        if (hasNavigationCallback()) dispatch(action);
         else navigateItem(delta);
     }
 
@@ -622,8 +634,29 @@ private AudioHistory.Record audioHistoryRecord;
         interceptItem(items.get(idx), startPositionMs > 0 ? startPositionMs : 0);
     }
 
+    private void traceSessionSeek(long positionMs, int mediaItemIndex) {
+        if (!com.github.catvod.crawler.DebugLogStore.acceptsTag("playback-seek")) return;
+        var controller = session == null ? null : session.getControllerForCurrentRequest();
+        String source = controller == null ? "unattributed_controller"
+                : getPackageName().equals(controller.getPackageName()) ? "app_controller" : "external_controller";
+        com.github.catvod.crawler.SpiderDebug.log("playback-seek", "phase=command_dispatch source=%s targetMs=%d mediaIndex=%d",
+                source, positionMs, mediaItemIndex);
+    }
+
     private ForwardingPlayer wrap(Player base) {
         return new ForwardingPlayer(base) {
+            @Override
+            public void seekTo(long positionMs) {
+                traceSessionSeek(positionMs, androidx.media3.common.C.INDEX_UNSET);
+                super.seekTo(positionMs);
+            }
+
+            @Override
+            public void seekTo(int mediaItemIndex, long positionMs) {
+                traceSessionSeek(positionMs, mediaItemIndex);
+                super.seekTo(mediaItemIndex, positionMs);
+            }
+
             @Override
             public void setMediaItem(@NonNull MediaItem item) {
                 interceptItem(item, 0);

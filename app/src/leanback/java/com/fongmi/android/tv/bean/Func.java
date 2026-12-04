@@ -3,7 +3,6 @@ package com.fongmi.android.tv.bean;
 import androidx.annotation.Nullable;
 
 import com.fongmi.android.tv.R;
-import com.fongmi.android.tv.following.FollowingPlaybackBridge;
 import com.fongmi.android.tv.impl.Diffable;
 import com.fongmi.android.tv.setting.CustomCspSetting;
 import com.fongmi.android.tv.utils.ResUtil;
@@ -48,14 +47,14 @@ public class Func implements Diffable<Func> {
         else if (resId == R.string.home_history_button) this.drawable = R.drawable.ic_setting_history;
         else if (resId == R.string.home_history) this.drawable = R.drawable.ic_setting_history;
         else if (resId == R.string.home_custom_csp) this.drawable = R.drawable.ic_site_config;
+        else if (resId == R.string.home_smb_order) this.drawable = R.drawable.ic_home_smb;
+        else if (resId == R.string.multi_repo) this.drawable = R.drawable.ic_multi_repo_tv;
     }
 
     private static String resolveText(int resId) {
-        if (resId == R.string.home_following) {
-            int unread = FollowingPlaybackBridge.cachedUnreadCount();
-            String text = ResUtil.getString(resId);
-            return unread > 0 ? text + " · " + unread : text;
-        }
+        // TV 首页按钮只放两字名称：带上「· 未读数」会被按钮宽度截成「追更…」，
+        // 未读数在追更页顶部的「追更 N 部 · 未读 N 部」里本来就有。
+        if (resId == R.string.home_following) return ResUtil.getString(resId);
         if (resId != R.string.home_custom_csp) return ResUtil.getString(resId);
         CustomCspSetting.Status status = CustomCspSetting.status();
         if (!status.available()) return ResUtil.getString(resId);

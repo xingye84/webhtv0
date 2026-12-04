@@ -20,7 +20,9 @@ public final class GithubProxy {
             "https://github.chenc.dev/",
             "https://gh-proxy.org/",
             "https://gh.monlor.com/",
-            "https://gh.acmsz.top/"
+            "https://gh.acmsz.top/",
+            // 按"整链接"写法实测可用、且不在其它分支默认清单里的源
+            "https://hk.gh-proxy.com/"
     };
 
     private GithubProxy() {
@@ -97,6 +99,16 @@ public final class GithubProxy {
         return false;
     }
 
+    /** 配置里的源是否全部是内置源：用户没加过自定义源，才适合补全默认清单。 */
+    public static boolean onlyBuiltIn(String configured) {
+        List<String> list = sources(configured);
+        if (list.isEmpty()) return true;
+        for (String item : list) {
+            if (!isBuiltIn(item)) return false;
+        }
+        return true;
+    }
+
     public static String setActive(String source) {
         if (isEmpty(source)) return Setting.getGithubProxy();
         String normalized = normalize(source);
@@ -135,6 +147,14 @@ public final class GithubProxy {
         List<String> list = sources(Setting.getGithubProxy());
         list.remove(normalized);
         return list.isEmpty() ? defaultSources() : String.join("\n", list);
+    }
+
+    /** 从给定配置文本里剔除某个源，用于内置源下线时同步已经保存过的清单。 */
+    public static String dropSource(String configured, String source) {
+        if (isEmpty(configured) || isEmpty(source)) return configured;
+        List<String> list = sources(configured);
+        list.remove(normalize(source));
+        return String.join("\n", list);
     }
 
     public static String normalizeConfig(String value) {

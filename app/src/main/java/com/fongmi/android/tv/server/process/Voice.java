@@ -1,6 +1,8 @@
 package com.fongmi.android.tv.server.process;
 
 import android.app.Activity;
+import android.content.Context;
+import android.media.AudioManager;
 import android.text.TextUtils;
 
 import com.fongmi.android.tv.App;
@@ -8,7 +10,9 @@ import com.fongmi.android.tv.R;
 import com.fongmi.android.tv.event.ServerEvent;
 import com.fongmi.android.tv.server.Nano;
 import com.fongmi.android.tv.server.Server;
+import com.fongmi.android.tv.server.LanPeers;
 import com.fongmi.android.tv.server.ServerToken;
+import com.fongmi.android.tv.server.VoiceDeviceTokens;
 import com.fongmi.android.tv.server.impl.Process;
 import com.fongmi.android.tv.service.PlaybackService;
 import com.fongmi.android.tv.theme.WebHtvAlertDialogBuilder;
@@ -51,16 +55,47 @@ public class Voice implements Process {
         return switch (cmd) {
             case "ping" -> Nano.ok(identity());
             case "pair" -> pair();
-            default -> authorized(params) ? dispatch(cmd, params) : unauthorized();
+            default -> authorized(session, params) ? dispatch(cmd, params) : unauthorized();
         };
     }
 
-    private boolean authorized(Map<String, String> params) {
-        return ServerToken.matches(params.get("token"));
+    /**
+     * 鉴权顺序：
+     * <p>① 本机回环来源直接放行（手机控制自己，不需要令牌；不认 {@code self=1} 参数，
+     * 那只是“作用域”开关，谁都能传）；
+     * <p>② 局域网已配对设备：{@code device} + 配对时下发的语音令牌，且该设备仍在配对列表里；
+     * <p>③ 兼容旧客户端：整机唯一的 {@code ServerToken}。
+     *
+     * <p>局域网接收关闭时，配对设备的令牌一律不认（等于把外部语音入口关掉），但本机回环不受影响。
+     */
+    private boolean authorized(IHTTPSession session, Map<String, String> params) {
+        if (isLoopback(session)) return true;
+        String device = params.get("device");
+        String token = params.get("token");
+        if (!TextUtils.isEmpty(device) && LanPeers.get().isEnabled() && VoiceDeviceTokens.matches(device, token)) return true;
+        return ServerToken.matches(token);
     }
 
+    /** 只接受 IP 字面量，避免主机名经 DNS 解析拿到回环权限。 */
+    private static boolean isLoopback(IHTTPSession session) {
+        String address = session.getRemoteIpAddress();
+        if (address == null) return false;
+        if (!address.matches("[0-9A-Fa-f:.\\[\\]]+")) return false;
+        try {
+            return java.net.InetAddress.getByName(address).isLoopbackAddress();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 401 带上原因头：新版手机端据此提示“去对端 增强功能 → 局域网控制授权 配对”，
+     * 不再触发旧的“电视弹窗允许语音控制”。旧版手机端不看这个头，行为不变。
+     */
     private Response unauthorized() {
-        return Nano.error(Response.Status.UNAUTHORIZED, "unauthorized");
+        Response response = Nano.error(Response.Status.UNAUTHORIZED, "unauthorized");
+        response.addHeader("X-WebHtv-Voice-Reason", "pair-required");
+        return response;
     }
 
     private Response dispatch(String cmd, Map<String, String> params) {
@@ -96,6 +131,8 @@ public class Voice implements Process {
             case CONTROL_PAUSE -> control("pause");
             case CONTROL_NEXT -> control("next");
             case CONTROL_PREV -> control("prev");
+            case CONTROL_VOLUME_UP -> control("volume_up");
+            case CONTROL_VOLUME_DOWN -> control("volume_down");
             default -> Nano.ok("unknown");
         };
     }
@@ -1397,8 +1434,11 @@ public class Voice implements Process {
     }
 
     private Response control(String type) {
+        if (TextUtils.isEmpty(type)) return Nano.error(Response.Status.SERVICE_UNAVAILABLE, "no-playback");
+        // 音量只依赖前台界面和系统音频，不要求正在播放：暂停在首页也能调。
+        if (isVolume(type)) return volume(type);
         PlaybackService service = Server.get().getService();
-        if (service == null || TextUtils.isEmpty(type)) return Nano.error(Response.Status.SERVICE_UNAVAILABLE, "no-playback");
+        if (service == null) return Nano.error(Response.Status.SERVICE_UNAVAILABLE, "no-playback");
         switch (type) {
             case "play" -> App.post(() -> service.player().play());
             case "pause" -> App.post(() -> service.player().pause());
@@ -1408,6 +1448,24 @@ public class Voice implements Process {
                 return Nano.ok("unknown");
             }
         }
+        return Nano.ok("control:" + type);
+    }
+
+    private static boolean isVolume(String type) {
+        return "volume_up".equals(type) || "volume_down".equals(type);
+    }
+
+    /**
+     * 音量增减走系统媒体音量，与遥控器上的音量键同一通道（界面上会显示系统音量条）。
+     * 对端可能连续下发多次，这里每次都独立调整一次，不做合并。
+     */
+    private Response volume(String type) {
+        if (App.activity() == null) return Nano.error(Response.Status.SERVICE_UNAVAILABLE, "app-not-open");
+        int direction = "volume_up".equals(type) ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER;
+        App.post(() -> {
+            AudioManager manager = (AudioManager) App.get().getSystemService(Context.AUDIO_SERVICE);
+            if (manager != null) manager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI);
+        });
         return Nano.ok("control:" + type);
     }
 
