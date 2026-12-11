@@ -1066,6 +1066,14 @@ public class Setting {
         Prefers.put("adblock", adblock);
     }
 
+    public static boolean isAdBlockNotice() {
+        return Prefers.getBoolean("ad_block_notice", true);
+    }
+
+    public static void putAdBlockNotice(boolean enabled) {
+        Prefers.put("ad_block_notice", enabled);
+    }
+
     public static boolean isZhuyin() {
         return Prefers.getBoolean("zhuyin");
     }
@@ -1384,6 +1392,7 @@ public class Setting {
     }
 
     public static void putDetailOpenMode(int mode) {
+        if (!Prefers.getPrefers().contains("tmdb_enabled")) putTmdbEnabled(isTmdbEnabled());
         if (mode == DETAIL_OPEN_CINEMA) {
             putDetailThemeMode(DETAIL_STYLE_CINEMA);
             mode = DETAIL_OPEN_ENHANCED;
@@ -1395,7 +1404,6 @@ public class Setting {
         int value = clampDetailOpenMode(mode);
         Prefers.put("detail_open_mode", value);
         Prefers.put("detail_interaction_mode", isTmdbMode(value) ? DETAIL_INTERACTION_SYSTEM : DETAIL_INTERACTION_ORIGINAL);
-        putTmdbEnabled(isTmdbMode(value));
     }
 
     public static boolean isTmdbMode(int mode) {
@@ -1928,6 +1936,16 @@ public class Setting {
         Prefers.put("smb_entry_enabled", enabled);
     }
 
+    // ===== 书架入口 =====
+    /** 是否显示书架入口；默认关闭，手机底栏和电视首页按钮共用这个开关。 */
+    public static boolean isReaderEntryEnabled() {
+        return Prefers.getBoolean("reader_entry_enabled", false);
+    }
+
+    public static void putReaderEntryEnabled(boolean enabled) {
+        Prefers.put("reader_entry_enabled", enabled);
+    }
+
     // ===== 首页搜索按钮：单击/长按分工 =====
     /** true=单击搜索、长按语音遥控（默认，保持老习惯）；false=单击语音遥控、长按搜索。 */
     public static boolean isVoiceSearchLongPress() {
@@ -1936,5 +1954,22 @@ public class Setting {
 
     public static void putVoiceSearchLongPress(boolean longPress) {
         Prefers.put("voice_search_long_press", longPress);
+    }
+
+
+    public static String getCalendarSource() {
+        return Prefers.getString("following_calendar_source", "FOLLOWING");
+    }
+
+    public static void putCalendarSource(String source) {
+        Prefers.put("following_calendar_source", source == null ? "FOLLOWING" : source);
+    }
+
+    public static String getTraktClientId() {
+        return Prefers.getString("trakt_client_id", "").trim();
+    }
+
+    public static void putTraktClientId(String clientId) {
+        Prefers.put("trakt_client_id", clientId == null ? "" : clientId.trim());
     }
 }
