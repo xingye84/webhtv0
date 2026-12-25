@@ -268,6 +268,29 @@ public class Migrations {
         }
     };
 
+    public static final Migration MIGRATION_49_50 = new Migration(49, 50) {
+        @Override
+        public void migrate(@NonNull SupportSQLiteDatabase database) {
+            addColumnIfMissing(database, "Config", "syncIdentity",
+                    "ALTER TABLE Config ADD COLUMN `syncIdentity` TEXT DEFAULT ''");
+            addColumnIfMissing(database, "Config", "syncAddressAliasesJson",
+                    "ALTER TABLE Config ADD COLUMN `syncAddressAliasesJson` TEXT DEFAULT '[]'");
+            database.execSQL("UPDATE Config SET `syncIdentity` = lower(substr(hex(randomblob(16)),1,8) || '-' || substr(hex(randomblob(16)),1,4) || '-4' || substr(hex(randomblob(16)),1,3) || '-a' || substr(hex(randomblob(16)),1,3) || '-' || substr(hex(randomblob(16)),1,12)) WHERE `syncIdentity` IS NULL OR `syncIdentity` = ''");
+            database.execSQL("CREATE TABLE IF NOT EXISTS HistoryDeletionEvent (`id` TEXT NOT NULL, `sourceId` TEXT NOT NULL, `configType` INTEGER NOT NULL, `scope` TEXT NOT NULL, `historyKey` TEXT NOT NULL, `siteKey` TEXT NOT NULL, `vodId` TEXT NOT NULL, `deletedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))");
+        }
+    };
+
+    /** 历史与收藏的锁定标记：默认 0（未锁），锁定后列表页不可删除。 */
+    public static final Migration MIGRATION_50_51 = new Migration(50, 51) {
+        @Override
+        public void migrate(@NonNull SupportSQLiteDatabase database) {
+            addColumnIfMissing(database, "History", "locked",
+                    "ALTER TABLE History ADD COLUMN `locked` INTEGER NOT NULL DEFAULT 0");
+            addColumnIfMissing(database, "Keep", "locked",
+                    "ALTER TABLE Keep ADD COLUMN `locked` INTEGER NOT NULL DEFAULT 0");
+        }
+    };
+
     private static void addColumnIfMissing(
             SupportSQLiteDatabase database,
             String table,

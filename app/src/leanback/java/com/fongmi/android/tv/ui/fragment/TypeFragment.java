@@ -31,6 +31,7 @@ import com.fongmi.android.tv.bean.Value;
 import com.fongmi.android.tv.bean.Vod;
 import com.fongmi.android.tv.databinding.FragmentTypeBinding;
 import com.fongmi.android.tv.model.SiteViewModel;
+import com.fongmi.android.tv.setting.SiteViewSetting;
 import com.fongmi.android.tv.ui.activity.CollectActivity;
 import com.fongmi.android.tv.ui.activity.HistoryResumeCoordinator;
 import com.fongmi.android.tv.ui.activity.HomeActivity;
@@ -112,7 +113,8 @@ public class TypeFragment extends BaseFragment implements CustomScroller.Callbac
     }
 
     private Style getStyle() {
-        return isFolder() ? Style.list() : getSite().getStyle(getArguments().getParcelable("style"));
+        // 「视图设置」按源覆盖海报比例；文件夹列表保持列表形态，不受影响。
+        return SiteViewSetting.apply(getKey(), getTypeId(), isFolder() ? Style.list() : getSite().getStyle(getArguments().getParcelable("style")));
     }
 
     private HashMap<String, String> getExtend() {
@@ -120,7 +122,9 @@ public class TypeFragment extends BaseFragment implements CustomScroller.Callbac
     }
 
     private List<Filter> getFilter() {
-        return Cache.copy(getTypeId());
+        String typeId = getTypeId();
+        if (!Cache.contains(typeId) && getParent() != null && getParent().getType() != null) typeId = getParent().getType().getTypeId();
+        return Cache.copy(typeId);
     }
 
     private Site getSite() {
@@ -170,7 +174,6 @@ public class TypeFragment extends BaseFragment implements CustomScroller.Callbac
     private void setViewModel() {
         mViewModel = new ViewModelProvider(this).get(SiteViewModel.class);
         mViewModel.getResult().observe(getViewLifecycleOwner(), this::setAdapter);
-        mViewModel.getAction().observe(getViewLifecycleOwner(), result -> Notify.show(result.getMsg()));
     }
 
     private void setFilters() {
@@ -225,7 +228,7 @@ public class TypeFragment extends BaseFragment implements CustomScroller.Callbac
     }
 
     private void addVideo(Result result) {
-        Style style = result.getStyle(getStyle());
+        Style style = SiteViewSetting.apply(getKey(), getTypeId(), result.getStyle(getStyle()));
         if (style.isList()) mAdapter.addAll(mAdapter.size(), result.getList());
         else addGrid(result.getList(), style);
         checkMore();
@@ -334,7 +337,7 @@ public class TypeFragment extends BaseFragment implements CustomScroller.Callbac
                 item.setSite(getSite());
                 HistoryResumeCoordinator.openSelected(requireActivity(), getHistoryResumeCid(), getHistoryResumeKey(), getHistoryResumeTargetCid(), item);
             } else {
-                VideoActivity.start(requireActivity(), getKey(), item.getId(), item.getName(), item.getPic(), isFolder() ? item.getName() : null);
+                VideoActivity.start(requireActivity(), getKey(), item, isFolder() ? item.getName() : null);
             }
         }
     }

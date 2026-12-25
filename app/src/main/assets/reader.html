@@ -1142,6 +1142,7 @@ window.__onReaderMode = function(mode){
     if(!mode) return;
     nativeReaderMode.legado = !!mode.legado;
     nativeReaderMode.inShelf = !!mode.inShelf;
+    nativeReaderMode.shelfable = !!mode.shelfable;
     if(mode.replaceRule !== undefined) nativeReaderMode.replaceRule = !!mode.replaceRule;
     var sw = $('btnSwitchSource');
     if(sw) sw.style.display = nativeReaderMode.legado ? '' : 'none';
@@ -1151,7 +1152,9 @@ window.__onReaderMode = function(mode){
 /* 替换净化（本书）：只影响当前这本书，由原生侧按书籍身份存，页面只反映状态。 */
 function refreshReplaceRule(){
     var row = $('replaceRuleRow');
-    if(row) row.style.display = nativeReaderMode.legado ? '' : 'none';
+    /* 规则对所有书生效（本地书、站源书、书源书都是同一套），所以开关对所有书都显示，
+       否则本地书既没入口、看起来也像"根本不支持净化"。 */
+    if(row) row.style.display = '';
     var on = nativeReaderMode.replaceRule !== false;
     qsa('#replaceRuleGroup .pill-opt').forEach(function(b){
         b.classList.toggle('active', b.dataset.on === (on ? '1' : '0'));
@@ -1160,7 +1163,7 @@ function refreshReplaceRule(){
 function refreshKeep(){
     var b = $('btnKeep');
     if(!b) return;
-    if(nativeReaderMode.legado){
+    if(nativeReaderMode.legado || nativeReaderMode.shelfable){
         // 书架里的书一律实心星：收藏状态就是书架成员资格，与“加入书架/从书架删除”同源
         keepOn = nativeReaderMode.inShelf;
     } else {
@@ -1171,7 +1174,7 @@ function refreshKeep(){
     b.classList.toggle('keep-on', keepOn);
 }
 $('btnKeep').addEventListener('click', function(){
-    if(nativeReaderMode.legado && window.AndroidReader && typeof AndroidReader.toggleShelf === 'function'){
+    if((nativeReaderMode.legado || nativeReaderMode.shelfable) && window.AndroidReader && typeof AndroidReader.toggleShelf === 'function'){
         try { AndroidReader.toggleShelf(); } catch(e){}
         return;
     }
@@ -2108,7 +2111,11 @@ function curlApply(p, dir){
     from.style.webkitClipPath = clip;
     if(fold){
         var len = Math.hypot(side - ax, H - by);
-        var ang = Math.atan2(H - by, side - ax) * 180 / Math.PI;
+        // 折痕条原本是竖直长条（沿自身 y 轴），rotate 后长轴必须与裁边重合。
+        // 裁边两端是 (ax,H)-(side,by)，方向向量 (side-ax, by-H)；
+        // 旧公式 atan2(H-by, side-ax) 量的是相对 x 轴的角度，只有 W==H 时碰巧相等，
+        // 竖屏手机上会偏二十多度，阴影条与切线交叉成一个大 X。
+        var ang = Math.atan2(-(side - ax), by - H) * 180 / Math.PI;
         var cx = (ax + side) / 2, cy = (H + by) / 2;
         fold.className = dir === 1 ? 'curl-fold' : 'curl-fold lt';
         fold.style.display = 'block';
@@ -2872,6 +2879,17 @@ var BATCH = 5;
 var prevChapterIndex = 0;
 var switchWatchdog = null;
 var pendingChapterPage = null;
+
+/* 原生端分块送正文的接收口（只换传输通道，渲染逻辑不参与）：正文太大时
+   一次 evaluateJavascript 塞进去会连回执都收不到，页面就一直白屏。 */
+window.__rcChunks = [];
+window.__injectChunks = function(metaJson){
+    var data = JSON.parse(metaJson);
+    data.content = (window.__rcChunks || []).join('');
+    window.__rcChunks = [];
+    __injectReader(data);
+    return 'ok';
+};
 
 function __injectReader(data){
     novelChapterLoading = false;

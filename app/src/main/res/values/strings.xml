@@ -92,6 +92,7 @@
     <string name="play_change">Change</string>
     <string name="play_short_display">Short</string>
     <string name="play_search">Search</string>
+    <string name="danmaku_search_keyword">Danmaku keyword…</string>
     <string name="play_fullscreen">Fullscreen</string>
     <string name="play_exit_fullscreen">Exit full</string>
     <string name="play_invert">Invert</string>
@@ -174,11 +175,30 @@
     <string name="danmaku_section_timing">Timing</string>
     <string name="danmaku_section_density">Density</string>
     <string name="danmaku_reset">Reset</string>
+    <string name="danmaku_font">Font</string>
+    <string name="danmaku_font_default">System default</string>
+    <string name="danmaku_font_import">Import font</string>
+    <string name="danmaku_font_imported">Imported font: %s</string>
+    <string name="danmaku_font_import_failed">Font import failed</string>
+    <string name="danmaku_font_load_failed">Failed to read fonts</string>
+    <string name="danmaku_content_title">Danmaku list</string>
+    <string name="danmaku_content_browse">Browse loaded danmaku</string>
+    <string name="danmaku_content_search_hint">Filter danmaku text</string>
+    <string name="danmaku_content_current">Current</string>
+    <string name="danmaku_content_following">Following</string>
+    <string name="danmaku_content_browsing">Browsing</string>
+    <string name="danmaku_content_loading">Organizing loaded danmaku…</string>
+    <string name="danmaku_content_empty">No loaded danmaku</string>
+    <string name="danmaku_content_no_match">No matching danmaku</string>
+    <string name="danmaku_content_count">%1$d items</string>
+    <string name="danmaku_content_count_filtered">%1$d / %2$d</string>
 
     <!-- Parse -->
     <string name="parse">Parse</string>
     <string name="parse_god">Super</string>
     <string name="parse_from">Parse from: <xliff:g name="name">%s</xliff:g></string>
+    <string name="play_sniffing">Sniffing…</string>
+    <string name="play_parsing">Parsing…</string>
 
     <!-- Push -->
     <string name="push">Push</string>
@@ -318,6 +338,26 @@
     <string name="setting_search_column">Search results per row</string>
     <string name="setting_site_column">Site display mode</string>
     <string name="setting_search_result_sort">Search result mode</string>
+    <string name="setting_aggregate_search">Aggregate search</string>
+    <string name="setting_aggregate_search_summary">%1$s · %2$s</string>
+    <string name="setting_aggregate_search_scope_all">All sites</string>
+    <string name="setting_aggregate_search_scope_current">Current site</string>
+    <string name="setting_aggregate_search_mode_merge">Merge</string>
+    <string name="setting_aggregate_search_mode_flat">Flat</string>
+    <string name="setting_aggregate_search_default_all">Default all-site search</string>
+    <string name="setting_aggregate_search_default_all_hint">Search all enabled sites by default; turn off to default to the current home site</string>
+    <string name="setting_aggregate_search_merge">Merge same-title results</string>
+    <string name="setting_aggregate_search_merge_hint">Combine matching titles from multiple sites into one card and pick a source on click</string>
+    <string name="setting_aggregate_search_sites">Manage searchable sites</string>
+    <string name="setting_aggregate_search_sites_count">Manage searchable sites (%1$d/%2$d)</string>
+    <string name="setting_aggregate_search_sites_empty">No sites configured</string>
+    <string name="search_aggregate_on">Merged</string>
+    <string name="search_aggregate_off">Merge</string>
+    <string name="search_aggregate_toggle_desc_on">Same-title merge is on; select to switch to flat list</string>
+    <string name="search_aggregate_toggle_desc_off">Same-title merge is off; select to merge same-title sources</string>
+    <string name="search_aggregate_source_count">%1$d sources</string>
+    <string name="search_aggregate_sources_subtitle">%1$d sources matched · select one to play</string>
+    <string name="search_aggregate_dialog_close">Close</string>
     <string name="repo_github">GitHub repository</string>
     <string name="repo_cnb">CNB repository</string>
     <string name="setting_debug_log">Debug log</string>
@@ -620,7 +660,7 @@
     <string name="setting_viewing_record_sync">Viewing record sync</string>
     <string name="viewing_record_sync_entry_summary">%1$s · Remote %2$d/%3$d · Webhook %4$d/%5$d</string>
     <string name="viewing_record_sync_switches">Switches</string>
-    <string name="viewing_record_sync_master_desc">Controls remote sync and webhook reporting.</string>
+    <string name="viewing_record_sync_master_desc">Controls WebDAV viewing history (including PC), remote sync, and webhook reporting.</string>
     <string name="viewing_record_sync_local_write">Allow local API changes</string>
     <string name="viewing_record_sync_local_write_desc">Allow crawler HTTP API to write or delete local viewing progress. Reading current playback is still available when off.</string>
     <string name="playback_remote_sync">Remote sync</string>
@@ -1521,6 +1561,10 @@
     <string name="player_cache">HLS disk cache limit</string>
     <string name="player_preload">Disk preload</string>
     <string name="player_next_episode_preload">Preload next episode</string>
+    <string name="player_next_episode_preload_mode">Next-episode preload timing</string>
+    <string name="player_next_episode_preload_mode_always">Always preload (~10s)</string>
+    <string name="player_next_episode_preload_mode_standard">Standard</string>
+    <string name="player_preload_decoder">Decoder prewarming</string>
     <string name="player_preload_threads">Preload concurrency</string>
     <string name="player_preload_threads_value">%1$d threads</string>
     <string name="player_preload_size">Disk preload quota</string>
@@ -1794,6 +1838,7 @@
     <string name="error_play_next">It\'s the last episode!</string>
     <string name="error_play_prev">It\'s the first episode!</string>
     <string name="error_play_parse">Unable to parse url</string>
+    <string name="error_play_sniff">Unable to sniff media url</string>
     <string name="error_play_drm">This device does not support the required DRM scheme</string>
     <string name="error_play_url">Unable to load url</string>
     <string name="error_play_mpv_hls_unsupported">MPV failed to play this HLS stream. Switch player manually or choose another line.</string>
@@ -1816,6 +1861,7 @@
     <string name="error_play_stage_output">Audio/video output failed. Reopen playback or try another decode mode.</string>
     <string name="error_play_stage_drm">DRM authorization or protected-media handling failed. Choose another line or player.</string>
     <string name="error_play_stage_unknown">Playback failed. Retry or switch player.</string>
+    <string name="error_episode_not_found">Cannot find the requested episode. Select another episode.</string>
     <string name="error_play_flag">No flag data</string>
     <string name="error_play_timeout">Timed out</string>
     <string name="error_play_fallback">%1$s playback failed, switched to %2$s</string>
@@ -1920,6 +1966,84 @@
     <string name="debug_log_copy_url">Copy URL</string>
     <string name="debug_log_no_browser">No browser app found. Use the LAN URL from another device.</string>
     <string name="debug_log_url_copied">Debug log URL copied</string>
+    <string name="debug_log_state_recording">Recording</string>
+    <string name="debug_log_state_off">Off</string>
+    <string name="debug_log_summary_kb">Recording · %1$d KB</string>
+    <string name="debug_log_summary_lines">Recording · %1$d lines</string>
+    <string name="debug_log_header_status">%1$s · %2$d/%3$d lines · %4$d KB</string>
+    <string name="debug_log_header_partial">Partial window</string>
+    <string name="debug_log_tab_logs">Live logs</string>
+    <string name="debug_log_tab_controls">Capture</string>
+    <string name="debug_log_tab_export">Export &amp; LAN</string>
+    <string name="debug_log_filter_all">All</string>
+    <string name="debug_log_filter_error">Errors</string>
+    <string name="debug_log_filter_error_count">Errors (%1$d)</string>
+    <string name="debug_log_filter_diag">AV Diag</string>
+    <string name="debug_log_filter_player">Player</string>
+    <string name="debug_log_filter_network">Network</string>
+    <string name="debug_log_filter_console">Console</string>
+    <string name="debug_log_filter_api">Source</string>
+    <string name="debug_log_filter_system">System</string>
+    <string name="debug_log_search_hint">Filter keyword, tag, or error…</string>
+    <string name="debug_log_pause">Pause</string>
+    <string name="debug_log_resume">Resume</string>
+    <string name="debug_log_mode_raw">With raw</string>
+    <string name="debug_log_mode_simple">Summary</string>
+    <string name="debug_log_scroll_bottom">Latest</string>
+    <string name="debug_log_empty_disabled">Debug logging is off. Enable rolling capture to record runtime and intermittent issues.</string>
+    <string name="debug_log_empty_filtered">No matching log entries.</string>
+    <string name="debug_log_empty_waiting">Recording is active. Waiting for log entries…</string>
+    <string name="debug_log_enable_now">Enable capture</string>
+    <string name="debug_log_reset_filter">Reset filters</string>
+    <string name="debug_log_capture_toggle">Always-on rolling capture</string>
+    <string name="debug_log_verbose_toggle">Verbose player diagnostics (on-demand)</string>
+    <string name="debug_log_capture_hint">Keeps bounded recent logs in app-private storage (1 MB RAM + up to 16 MB rolling disk) with automatic credential/URL redaction. Turning off stops capture and clears retained logs.</string>
+    <string name="debug_log_disable_confirm_title">Stop capture and clear logs?</string>
+    <string name="debug_log_disable_confirm_message">Turning off debug logging stops recording and clears all retained logs on this device. Export first if you need them.</string>
+    <string name="debug_log_disable_confirm_ok">Stop &amp; clear</string>
+    <string name="debug_log_clear_confirm_title">Clear retained logs?</string>
+    <string name="debug_log_clear_confirm_message">This removes all retained logs in memory and rolling disk files while keeping capture active.</string>
+    <string name="debug_log_cleared">Debug logs cleared</string>
+    <string name="debug_log_diag_section_title">Incident &amp; playback diagnostics</string>
+    <string name="debug_log_mark_incident">Mark incident</string>
+    <string name="debug_log_deep_start">60s deep probe</string>
+    <string name="debug_log_deep_stop">Stop probe</string>
+    <string name="debug_log_fel_start">Run FEL probe</string>
+    <string name="debug_log_fel_stop">Cancel probe</string>
+    <string name="debug_log_categories_title">Capture categories</string>
+    <string name="debug_log_storage_title">Buffer &amp; completeness</string>
+    <string name="debug_log_direct_export_title">In-app export &amp; share</string>
+    <string name="debug_log_direct_export_hint">Share or save sanitized logs directly inside the app without switching to a browser.</string>
+    <string name="debug_log_share_txt">Share TXT</string>
+    <string name="debug_log_share_zip">Share ZIP bundle</string>
+    <string name="debug_log_save_local">Save to Downloads</string>
+    <string name="debug_log_copy_recent">Copy recent logs</string>
+    <string name="debug_log_export_busy">Preparing log export…</string>
+    <string name="debug_log_export_failed">Export failed: %1$s</string>
+    <string name="debug_log_saved_to">Saved to: %1$s</string>
+    <string name="debug_log_share_fallback_saved">No share app on this device. Saved to: %1$s</string>
+    <string name="debug_log_logs_copied">Recent logs copied (%1$d entries)</string>
+    <string name="debug_log_entry_copied">Log entry copied</string>
+    <string name="debug_log_no_logs_to_copy">No log entries to copy</string>
+    <string name="debug_log_lan_title">LAN web console (cross-device)</string>
+    <string name="debug_log_lan_share_toggle">Allow LAN log access for 15 minutes</string>
+    <string name="debug_log_lan_share_on">A temporary private link is active for %1$d min. Disable it anytime to revoke access.</string>
+    <string name="debug_log_lan_share_off">Off by default. Enabling generates a short-lived, hard-to-guess link for the QR code.</string>
+    <string name="debug_log_qr_desc">QR code for LAN debug log page</string>
+    <string name="debug_log_lan_qr_hint">Scan with a phone or open the LAN URL on a computer on the same network to inspect live logs or download TXT/ZIP.</string>
+    <string name="debug_log_lan_url_label">LAN: %1$s</string>
+    <string name="debug_log_local_url_label">Local: %1$s</string>
+    <string name="debug_log_copy_txt_url">Copy TXT link</string>
+    <string name="debug_log_footer_mark">Mark</string>
+    <string name="debug_log_footer_export">Export</string>
+    <string name="debug_log_footer_clear">Clear</string>
+    <string name="debug_log_entry_detail_title">Log entry details</string>
+    <string name="debug_log_copy_entry">Copy entry</string>
+    <string name="debug_log_minimize">Float</string>
+    <string name="debug_log_minimized_hint">Minimized to floating button. Tap it on any screen to expand.</string>
+    <string name="debug_log_floating_label">Logs</string>
+    <string name="debug_log_floating_desc">Expand debug logs</string>
+    <string name="debug_log_floating_close">Hide floating log button</string>
     <string name="manage_page_web">Web page</string>
     <string name="manage_page_dialog_message">Management page is running.\n\nLAN URL:\n%1$s\n\nLocal URL:\n%2$s\n\nKeep this page open while managing files or settings. The service stops automatically after the browser page is closed for a while, or you can stop it manually.</string>
     <string name="manage_page_open_browser">Open browser</string>
@@ -2048,6 +2172,25 @@
         <item>Following page</item>
         <item>Site injection</item>
     </string-array>
+    <string name="site_view">View style</string>
+
+    <string-array name="select_site_view">
+        <item>Follow config</item>
+        <item>Portrait</item>
+        <item>Landscape</item>
+        <item>Square</item>
+        <item>Custom</item>
+    </string-array>
+    <string name="site_view_hint">Applies to this source only</string>
+    <string name="site_view_default">Source default</string>
+    <string name="site_view_by_category">By category</string>
+    <string name="site_view_category_inherit">Use source default</string>
+    <string name="site_view_no_category">This source has no categories to set</string>
+    <string name="site_view_category_locked">All categories follow the config while the default is "follow config". Pick a shape first to set categories separately.</string>
+    <string name="site_view_custom">Custom ratio</string>
+    <string name="site_view_custom_hint">x or x:y, e.g. 2 means 2:1</string>
+    <string name="site_view_custom_invalid">Enter a ratio like 2 or 2:1, between 0.1 and 4</string>
+
 
     <string-array name="select_search_ui">
         <item>Landscape</item>
@@ -2401,6 +2544,13 @@
     <string name="detail_tmdb_posters">Posters</string>
     <string name="detail_no_overview">No overview</string>
     <string name="detail_image_rotate">Rotate</string>
+    <string name="picture_viewer_counter">Image %1$d / %2$d</string>
+    <string name="picture_viewer_error">This image failed to load. Tap to retry.</string>
+    <string name="novel_preview_counter">Chapter %1$d / %2$d</string>
+    <string name="novel_preview_fullscreen_hint">Tap the preview for full screen</string>
+
+
+    <string name="picture_viewer_fullscreen_hint">Press OK for full screen</string>
     <string name="tmdb_external_links_label">External links</string>
     <string name="tmdb_ratings_label">Ratings</string>
     <string name="tmdb_ratings_votes">Votes</string>
@@ -3342,6 +3492,9 @@
 <string name="keep_title">Favorites</string>
 <string name="menu_clear">Clear</string>
 <string name="menu_delete">Delete</string>
+    <string name="menu_lock">Lock</string>
+    <string name="toast_unlock_first">Unlock this item first</string>
+    <string name="lock_clear_skipped">Skipped %1$d locked items</string>
 <string name="dialog_clear_history">Clear history</string>
 <string name="dialog_clear_history_message">Clear all watch history? This cannot be undone.</string>
 <string name="dialog_clear_keep">Clear favorites</string>
@@ -3498,9 +3651,16 @@
     <string name="reader_shelf_import_none">Nothing was imported</string>
     <string name="reader_shelf_import_result">Imported %1$d books, %2$d chapters</string>
     <string name="reader_shelf_import_failed">Import failed: %1$s</string>
+<string name="reader_shelf_pick_title">Pick what to import</string>
+<string name="reader_shelf_pick_import">Import</string>
+<string name="reader_shelf_pick_select_all">Select all</string>
+<string name="reader_shelf_pick_clear_all">Clear all</string>
+<string name="reader_shelf_pick_cancel">Cancel</string>
+<string name="reader_shelf_pick_empty">Select at least one item</string>
     <string name="home_reader">Bookshelf</string>
     <string name="reader_shelf_sources">Book sources</string>
     <string name="reader_shelf_source_search">Find books</string>
+    <string name="reader_shelf_replace">Purify</string>
     <string name="reader_shelf_cache">Cache</string>
     <string name="reader_shelf_cached">Cached</string>
     <string name="reader_shelf_cache_continue">Cache rest</string>
@@ -3570,7 +3730,14 @@
     <string name="replace_rule_edit">编辑</string>
     <string name="replace_rule_disable">停用</string>
     <string name="replace_rule_delete">删除</string>
-    <string name="replace_rule_entry">替换净化</string>
 
     <string name="about_opensource">书源解析内核（规则解析、目录、正文、替换净化）移植自开源项目 Legado（GPL-3.0，github.com/gedoor/legado），按其许可证分发；本项目同样遵循 GPL-3.0，详见仓库 THIRD_PARTY_NOTICES.md。</string>
+    <string name="reader_shelf_source_all">All</string>
+    <string name="reader_shelf_source_local">Local</string>
+    <string name="reader_shelf_source_legado">Source</string>
+    <string name="reader_shelf_source_site">Site</string>
+    <string name="reader_shelf_total">%1$d books</string>
+    <string name="reader_shelf_type_local">Local</string>
+    <string name="reader_shelf_type_legado">Source</string>
+    <string name="reader_shelf_type_site">Site</string>
 </resources>

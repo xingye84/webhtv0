@@ -127,6 +127,10 @@ public class History implements Diffable<History> {
     @SerializedName("tmdbEpisodeNumber")
     @ColumnInfo(defaultValue = "0")
     private int tmdbEpisodeNumber;
+    /** 锁定：该记录不能被删除或清空，只有本人在历史页手动解锁。默认不锁。 */
+    @SerializedName("locked")
+    @ColumnInfo(defaultValue = "0")
+    private boolean locked;
 
     @SerializedName("player")
     @ColumnInfo(defaultValue = "-1")
@@ -204,6 +208,7 @@ public class History implements Diffable<History> {
         item.playbackSourceKey = playbackSourceKey;
         item.sourceBindingKey = sourceBindingKey;
         item.displayIdentity = displayIdentity;
+        item.locked = locked;
         return item;
     }
 
@@ -473,6 +478,35 @@ public class History implements Diffable<History> {
         int deleted = AppDatabase.get().getHistoryDao().delete(cid);
         AppDatabase.get().getTmdbSeasonProgressDao().deleteByCid(cid);
         if (deleted > 0) notifyChanged();
+    }
+
+    /**
+     * 清空历史：跳过已锁定的记录，返回被跳过的条数。
+     *
+     * <p>锁定项本身不删；另外同一 TMDB 身份的记录会被聚合删除连带清掉，所以只要这一组里
+     * 有已锁定的记录，同组的未锁定记录也一并保留，避免“删掉别的记录把锁定项带走”。
+     */
+    public static int deleteUnlockedForDisplay() {
+        List<History> items = getForDisplay();
+        java.util.Set<String> lockedIdentities = new java.util.HashSet<>();
+        int skipped = 0;
+        for (History item : items) {
+            if (!item.isLocked()) continue;
+            skipped++;
+            String identity = HistoryDisplayPolicy.tmdbIdentity(item);
+            if (!identity.isEmpty()) lockedIdentities.add(identity);
+        }
+        if (skipped == 0) {
+            deleteForDisplay();
+            return 0;
+        }
+        for (History item : items) {
+            if (item.isLocked()) continue;
+            String identity = HistoryDisplayPolicy.tmdbIdentity(item);
+            if (!identity.isEmpty() && lockedIdentities.contains(identity)) continue;
+            item.deleteDisplayItem();
+        }
+        return skipped;
     }
 
     public static void deleteForDisplay() {
@@ -780,6 +814,33 @@ public class History implements Diffable<History> {
         return vodFlag;
     }
 
+    public boolean isLocked() {
+        return locked;
+    }
+
+    public void setLocked(boolean locked) {
+        this.locked = locked;
+    }
+
+    /**
+     * 历史页切换锁定：先改内存值（页面立即反映），再落库。
+     *
+     * <p>历史页显示的是聚合投影，一行可能代表同一 TMDB 身份的多条记录，所以除了这一行本身，
+     * 同身份的记录也要一起锁上/解锁，否则「聚合显示的那条锁了，被合并掉的兄弟还留着」。</p>
+     */
+    public void applyLocked(boolean locked) {
+        setLocked(locked);
+        try {
+            AppDatabase.get().getHistoryDao().updateLocked(getKey(), locked);
+            String mediaType = normalizeMediaType(getMediaType());
+            if (getTmdbId() > 0 && !mediaType.isEmpty()) {
+                // 只锁同一季的记录：历史页按「剧 + 季」聚合，别的季是另一条卡片。
+                AppDatabase.get().getHistoryDao().updateLockedByTmdb(getTmdbId(), mediaType, getTmdbSeasonNumber(), locked);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     public void setVodFlag(String vodFlag) {
         this.vodFlag = vodFlag;
     }
@@ -834,6 +895,15 @@ public class History implements Diffable<History> {
 
     public long getUpdateTime() {
         return updateTime;
+    }
+
+    public void setUpdateTime(long updateTime) {
+        this.updateTime = updateTime;
+    }
+
+    public History markSynced() {
+        this.updateTime = System.currentTimeMillis();
+        return this;
     }
 
     public long getOpening() {
@@ -1352,7 +1422,7 @@ public class History implements Diffable<History> {
                 AppDatabase.get().getHistoryDao().delete(getCid(), previous);
                 AppDatabase.get().getTrackDao().delete(previous);
             }
-            AppDatabase.get().getHistoryDao().insertOrUpdate(this);
+            AppDatabase.get().getHistoryDao().insertOrUpdatePreservingLock(this);
             TmdbSeasonProgressStore.write(this);
             saved[0] = true;
             return null;
@@ -1381,7 +1451,7 @@ public class History implements Diffable<History> {
             position = Math.max(0, originPosition);
             if (originDuration > 0) duration = originDuration;
             createTime = updateTime = System.currentTimeMillis();
-            AppDatabase.get().getHistoryDao().insertOrUpdate(this);
+            AppDatabase.get().getHistoryDao().insertOrUpdatePreservingLock(this);
             TmdbSeasonProgressStore.write(this);
             saved[0] = true;
             return null;
@@ -1402,14 +1472,35 @@ public class History implements Diffable<History> {
     }
 
     public History save() {
+        return persist(false, false);
+    }
+
+    public boolean saveSnapshot(boolean mergeByName) {
+        boolean[] written = {false};
+        persist(true, mergeByName, written);
+        return written[0];
+    }
+
+    private History persist(boolean rejectStale, boolean mergeByName) {
+        return persist(rejectStale, mergeByName, null);
+    }
+
+    private History persist(boolean rejectStale, boolean mergeByName, boolean[] written) {
         enrichTmdbId();
-        updateTime = System.currentTimeMillis();
+        if (!rejectStale) updateTime = Math.max(updateTime, System.currentTimeMillis());
         History[] before = {null};
         boolean[] saved = {false};
-        TmdbSeasonProgressStore.runInTransaction(() -> {
+        Runnable write = () -> TmdbSeasonProgressStore.runInTransaction(() -> {
             long deletedAt = latestDeletion(PlaybackDeleteTombstoneStore.snapshot(), getKey());
             if (!writeSurvivesDeletion(getCreateTime(), deletedAt)) return null;
             before[0] = find(getCid(), getKey());
+            if (rejectStale && isOlderThanPersisted(before[0])) return null;
+            if (mergeByName && canMergeByName()) {
+                List<History> items = findByName(getCid(), getVodName());
+                for (History item : items) {
+                    if (!isOlderThanPersisted(item) && item.shouldMerge(this, false)) item.copyTo(this).delete();
+                }
+            }
             // 播放页退出时 mHistory 可能还带着空封面/占位图，直接整行覆盖会把
             // 详情页海报或刚写入的截图又冲掉；沿用库里已经落下的可用封面。
             if (before[0] != null) {
@@ -1421,14 +1512,28 @@ public class History implements Diffable<History> {
             if (mediaIdentityChanged(before[0], this)) {
                 AppDatabase.get().getTmdbSeasonProgressDao().deleteBySource(getCid(), getKey());
             }
-            AppDatabase.get().getHistoryDao().insertOrUpdate(this);
+            AppDatabase.get().getHistoryDao().insertOrUpdatePreservingLock(this);
             TmdbSeasonProgressStore.write(this);
             saved[0] = true;
             return null;
         });
+        if (mergeByName && canMergeByName()) {
+            synchronized (PlaybackProgressWriter.class) {
+                write.run();
+            }
+        } else {
+            write.run();
+        }
+        if (written != null) written[0] = saved[0];
         if (saved[0] && recommendationSignalsChanged(before[0], this)) notifyChanged();
         if (saved[0]) FollowingStore.project(this);
         return this;
+    }
+
+    private boolean isOlderThanPersisted(History persisted) {
+        if (persisted == null) return false;
+        long incoming = Math.max(getCreateTime(), getUpdateTime());
+        return incoming > 0 && persisted.getCreateTime() > incoming;
     }
 
     public History delete() {

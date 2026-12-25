@@ -8,6 +8,8 @@ public class ReaderBook {
 
     public static final String TYPE_LOCAL = "local";
     public static final String TYPE_LEGADO = "legado";
+    /** 站点小说：章节就是该线路的集，正文按章向站点解析。 */
+    public static final String TYPE_SITE = "site";
 
     public String id;
     public String type = TYPE_LOCAL;
@@ -24,6 +26,8 @@ public class ReaderBook {
     public String path = "";
     public String entry = "";
     public String format = "";
+    /** {@link #format} 取值之一：正文按章分散在 zip 条目里（见 {@link #isZipDir()}）。 */
+    public static final String FORMAT_ZIPDIR = "zipdir";
     public String cover = "";
     public long size;
     public long updatedAt;
@@ -36,17 +40,37 @@ public class ReaderBook {
     public List<ReaderChapter> chapters = new ArrayList<>();
     /** EPUB 每个章节对应的 zip 条目路径；其他格式为空。 */
     public List<String> epubEntries = new ArrayList<>();
+    /** 站点小说：打开这本书时已经拿到的那一章正文（一章即全本的站点常见）。 */
+    public String text = "";
+    /** {@link #text} 属于第几章（-1 表示没有）。 */
+    public int textChapter = -1;
 
     public boolean isLegado() {
         return TYPE_LEGADO.equals(type);
     }
 
+    public boolean isSite() {
+        return TYPE_SITE.equals(type);
+    }
+
+    /**
+     * ZIP 里的子文件夹导入成的书：一本小说的正文分散在压缩包内的多个条目里，
+     * 每一章对应一个条目（条目名存在 {@link ReaderChapter#variable()}）。
+     */
+    public boolean isZipDir() {
+        return FORMAT_ZIPDIR.equals(format);
+    }
+
     public String siteKey() {
-        return (isLegado() ? "legado://" : "local://") + id;
+        return prefix() + id;
     }
 
     public String chapterScheme() {
-        return (isLegado() ? "legado://" : "local://") + id + "/";
+        return prefix() + id + "/";
+    }
+
+    private String prefix() {
+        return isLegado() ? "legado://" : (isSite() ? "site://" : "local://");
     }
 
     public int chapterIndex(String chapterUrl) {
@@ -95,6 +119,8 @@ public class ReaderBook {
         out.cacheBytes = cacheBytes;
         out.chapters = chapters == null ? new ArrayList<>() : new ArrayList<>(chapters);
         out.epubEntries = epubEntries == null ? new ArrayList<>() : new ArrayList<>(epubEntries);
+        out.text = text == null ? "" : text;
+        out.textChapter = textChapter;
         return out;
     }
 }

@@ -6,6 +6,7 @@ import android.os.Parcelable;
 import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 
 import com.fongmi.android.tv.App;
 import com.fongmi.android.tv.api.config.VodConfig;
@@ -16,7 +17,9 @@ import com.fongmi.android.tv.gson.MsgAdapter;
 import com.fongmi.android.tv.gson.UrlAdapter;
 import com.fongmi.android.tv.setting.DanmakuSetting;
 import com.fongmi.android.tv.utils.Util;
+import com.fongmi.android.tv.utils.TorrentUrl;
 import com.github.catvod.utils.Trans;
+import com.google.gson.JsonElement;
 import com.google.gson.annotations.JsonAdapter;
 import com.google.gson.annotations.SerializedName;
 
@@ -38,6 +41,49 @@ import java.util.Map;
 public class Result implements Parcelable {
 
     private transient Auth.Context auth;
+    private transient List<Episode> resolvedEpisodes;
+    private transient boolean thunderStream;
+    private transient java.io.File torrentFile;
+
+    public java.io.File getTorrentFile() {
+        return torrentFile;
+    }
+
+    public void setTorrentFile(java.io.File file) {
+        torrentFile = file;
+    }
+
+    public Result continueTorrent(String key, String flag, String selection) {
+        if (torrentFile == null || !getKey().equals(key) || !getFlag().equals(flag) || !TorrentUrl.match(selection)) return null;
+        if (getResolvedEpisodes().stream().noneMatch(episode -> selection.equals(episode.getUrl()))) return null;
+        if (!torrentFile.isFile()) return null;
+        Result next = objectFrom(toString());
+        next.setTorrentFile(torrentFile);
+        next.setUrl(selection);
+        return next;
+    }
+
+    public List<Episode> getResolvedEpisodes() {
+        return resolvedEpisodes == null ? List.of() : resolvedEpisodes;
+    }
+
+    public void setResolvedEpisodes(List<Episode> episodes) {
+        resolvedEpisodes = episodes;
+    }
+
+    public void useThunderStream() {
+        // Torrent download credentials belong to the origin, never to the local player URL.
+        header = new HashMap<>();
+        auth = null;
+        parse = 0;
+        jx = 0;
+        playUrl = "";
+        thunderStream = true;
+    }
+
+    public boolean isThunderStream() {
+        return thunderStream;
+    }
 
     public Auth.Context getAuth() {
         return auth;
@@ -83,6 +129,13 @@ public class Result implements Parcelable {
     @JsonAdapter(MsgAdapter.class)
     private String msg;
 
+    /**
+     * XBPQ（ad 仓库里的 XBPQ spide）返回的阅读内容：漫画是图片地址数组，小说是正文文本。
+     * 原生 Result 只认 url/playUrl，这个字段不接住的话两类阅读内容都会当成「空地址」被丢掉。
+     */
+    @SerializedName("content")
+    private JsonElement content;
+
     @SerializedName("danmaku")
     @JsonAdapter(DanmakuAdapter.class)
     private List<Danmaku> danmaku;
@@ -120,8 +173,19 @@ public class Result implements Parcelable {
     private Integer jx;
     @SerializedName("drm")
     private Drm drm;
+    @SerializedName("timeshift")
+    private Timeshift timeshift;
 
     public Result() {
+    }
+
+    @Nullable
+    public Timeshift getTimeshift() {
+        return timeshift;
+    }
+
+    public void setTimeshift(@Nullable Timeshift timeshift) {
+        this.timeshift = timeshift;
     }
 
     protected Result(Parcel in) {
@@ -412,7 +476,7 @@ public class Result implements Parcelable {
     }
 
     public boolean shouldUseParse() {
-        if (!VodConfig.hasParse()) return false;
+        if (thunderStream || !VodConfig.hasParse()) return false;
         return (getPlayUrl().isEmpty() && VodConfig.get().getFlags().contains(getFlag())) || getJx() == 1;
     }
 
@@ -446,6 +510,10 @@ public class Result implements Parcelable {
     public Result clear() {
         getList().clear();
         return this;
+    }
+
+    public JsonElement getContent() {
+        return content;
     }
 
     public Result trans() {

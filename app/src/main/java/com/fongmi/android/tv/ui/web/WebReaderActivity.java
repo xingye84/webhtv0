@@ -32,7 +32,9 @@ import com.fongmi.android.tv.ui.novel.NovelRouter;
 import com.fongmi.android.tv.ui.novel.ReaderHistory;
 import com.fongmi.android.tv.ui.dialog.LegadoSourceSwitchDialog;
 import com.fongmi.android.tv.reader.LocalBookContent;
+import com.fongmi.android.tv.reader.ReplacePurifier;
 import com.fongmi.android.tv.reader.ReaderBook;
+import com.fongmi.android.tv.reader.ReaderChapter;
 import com.fongmi.android.tv.reader.ReaderBookStore;
 import com.fongmi.android.tv.reader.ReplaceRulePreference;
 import com.fongmi.android.tv.reader.source.LegadoBookService;
@@ -316,11 +318,27 @@ public class WebReaderActivity extends AppCompatActivity {
             }
         }
 
+        // 站点小说（XBPQ 等 content 下发的正文）也当一本书来读：章节表就是这条线路的所有集，
+        // 只有立起书身份，全屏阅读器才有目录/进度/收藏星，而不是一段散文。
+        if (readerBook == null && kind == 1 && !payload.isEmpty() && !chapters.isEmpty()) {
+            readerBook = buildSiteBook();
+            previewBook = true;
+        }
+
         // 注册当前阅读器实例，供播放器解析完成后回传结果
         NovelRouter.currentReader = this;
 
         // 阅读进度：有 vodId 才能稳定标识一本书；无则只阅读不记录
-        record = new ReaderHistory.Record(siteKey, vodId, flag, vodName, vodPic);
+        if (readerBook != null && readerBook.isSite()) {
+            // 站点书的身份用 site://<id>（书架/进度/收藏都以它为准），siteKey 变量留给站点解析
+            siteKey = readerBook.sourceId == null || readerBook.sourceId.isEmpty() ? siteKey : readerBook.sourceId;
+            // 从书架打开时 Intent 不带 flag，线路名就取书里存的 variable
+            if (TextUtils.isEmpty(flag)) flag = readerBook.variable == null ? "" : readerBook.variable;
+            vodId = readerBook.vodId();
+            record = new ReaderHistory.Record(readerBook.siteKey(), readerBook.vodId(), flag, vodName, vodPic);
+        } else {
+            record = new ReaderHistory.Record(siteKey, vodId, flag, vodName, vodPic);
+        }
         if (readerBook != null) {
             if (readerBook.lastAnchor > 0) {
                 index = readerBook.lastChapter;
@@ -443,6 +461,14 @@ public class WebReaderActivity extends AppCompatActivity {
         webView.loadUrl("file:///android_asset/reader.html");
         // 兜底：WebView 迟迟不回调时也要放开占位层，不能让它永久遮挡页面
         loading.postDelayed(this::hideLoading, 8000);
+        // 页面根本没起来（WebView 渲染进程被系统回收/崩溃）时，屏幕上只剩一张空白纸、
+        // JS 也死了，返回键会卡在这里只能杀进程。这种情况直接提示并退出。
+        loading.postDelayed(() -> {
+            if (isFinishing() || isDestroyed() || pageFinished) return;
+            SpiderDebug.log(TAG, "reader page never finished, exit");
+            ReaderToast.show(this, "阅读页加载失败，已退出");
+            finish();
+        }, 15000);
     }
 
     /**
@@ -465,26 +491,85 @@ public class WebReaderActivity extends AppCompatActivity {
         });
     }
 
+    /** 一次 evaluateJavascript 的传参上限：正文整份塞进去会连回执都收不到（log 里 len=747300 之后断掉）。 */
+    private static final int INJECT_DIRECT_LIMIT = 160 * 1024;
+    /** 分块大小：每块 128KB，跨进程安全，一本 0.7MB 的书也就 6 个来回。 */
+    private static final int INJECT_CHUNK_SIZE = 128 * 1024;
+
     private void inject(String json) {
         if (webView == null) return;
         try {
             // 用 typeof 探测模板函数是否就绪，回执写日志：区分「注入没发生」和「注入了但渲染失败」
             json = jsSafe(json);
-            String js = "(function(){try{"
-                    + "if(typeof window.__injectReader!=='function') return 'no-fn';"
-                    + "window.__injectReader(" + json + ");"
-                    + "var r=document.getElementById('reader');"
-                    + "return 'ok children='+(r?r.children.length:-1)+' theme='+document.body.className;"
-                    + "}catch(e){return 'err '+e;}})()";
             SpiderDebug.log(TAG, "inject len=%d head=%s", json.length(), json.substring(0, Math.min(160, json.length())));
-            webView.evaluateJavascript(js, value -> {
-                SpiderDebug.log(TAG, "injectResult %s", value);
-                afterInject();
-            });
+            if (json.length() > INJECT_DIRECT_LIMIT) injectChunked(json);
+            else injectDirect(json);
         } catch (Throwable e) {
             SpiderDebug.log(TAG, e);
             hideLoading();
         }
+    }
+
+    /** 常规尺寸：整份 JSON 作为对象字面量一次注入（行为与以前完全一致）。 */
+    private void injectDirect(String json) {
+        String js = "(function(){try{"
+                + "if(typeof window.__injectReader!=='function') return 'no-fn';"
+                + "window.__injectReader(" + json + ");"
+                + "var r=document.getElementById('reader');"
+                + "return 'ok children='+(r?r.children.length:-1)+' theme='+document.body.className;"
+                + "}catch(e){return 'err '+e;}})()";
+        webView.evaluateJavascript(js, value -> {
+            SpiderDebug.log(TAG, "injectResult %s", value);
+            afterInject();
+        });
+    }
+
+    /**
+     * 大章节：正文切块逐次送进 window.__rcChunks，最后只传元信息让模板拼回完整 data 再渲染。
+     *
+     * <p>模板侧的渲染函数没有任何改动，只是换了一条传输通道。
+     */
+    private void injectChunked(String json) {
+        String meta;
+        String content;
+        try {
+            JSONObject data = new JSONObject(json);
+            content = data.optString("content", "");
+            data.put("content", "");
+            meta = data.toString();
+            SpiderDebug.log(TAG, "injectChunked meta=%d content=%d", meta.length(), content.length());
+        } catch (Throwable e) {
+            SpiderDebug.log(TAG, "injectChunked parse failed, fallback direct: %s", e.toString());
+            injectDirect(json);
+            return;
+        }
+        // 逐块串行推进（上一块的回执到了再发下一块），块序天然稳定，不会把正文接乱。
+        webView.evaluateJavascript("window.__rcChunks=[];", v -> pushChunk(content, 0, meta));
+    }
+
+    private void pushChunk(String content, int from, String meta) {
+        if (webView == null || isFinishing() || isDestroyed()) return;
+        if (from >= content.length()) {
+            renderChunked(meta);
+            return;
+        }
+        String part = content.substring(from, Math.min(content.length(), from + INJECT_CHUNK_SIZE));
+        webView.evaluateJavascript("window.__rcChunks.push(" + jsSafe(JSONObject.quote(part)) + ");",
+                v -> pushChunk(content, from + part.length(), meta));
+    }
+
+    private void renderChunked(String meta) {
+        if (webView == null) return;
+        String js = "(function(){try{"
+                + "if(typeof window.__injectChunks!=='function') return 'no-fn';"
+                + "var r=window.__injectChunks(" + jsSafe(JSONObject.quote(meta)) + ");"
+                + "var rd=document.getElementById('reader');"
+                + "return r+' children='+(rd?rd.children.length:-1)+' theme='+document.body.className;"
+                + "}catch(e){return 'err '+e;}})()";
+        webView.evaluateJavascript(js, value -> {
+            SpiderDebug.log(TAG, "injectResult %s", value);
+            afterInject();
+        });
     }
 
     /**
@@ -560,7 +645,8 @@ public class WebReaderActivity extends AppCompatActivity {
                 // 小说：novel://{title,content}
                 JSONObject n = parseNovel(payload);
                 data.put("title", n.optString("title", vodName));
-                data.put("content", n.optString("content", ""));
+                // 站点小说直开（不存书架）也过替换净化，口径与书架里的站点书一致
+                data.put("content", ReplacePurifier.apply(purifyBook(), n.optString("content", "")));
             } else {
                 // 漫画：pics://url1&&url2（图片）或 pics://xxx.pdf（PDF 漫画）
                 String pdfFile = downloadPdfIfNeeded(payload);
@@ -579,6 +665,17 @@ public class WebReaderActivity extends AppCompatActivity {
             SpiderDebug.log(TAG, e);
             return "{\"kind\":" + kind + ",\"title\":\"加载失败\",\"content\":\"\",\"images\":[],\"chapters\":[],\"current\":0}";
         }
+    }
+
+    /** 净化用的书籍身份：书架里有书就用它；站点直开时用站点/影片信息临时立一本，开关按 site://id 存。 */
+    private ReaderBook purifyBook() {
+        if (readerBook != null) return readerBook;
+        ReaderBook tmp = new ReaderBook();
+        tmp.type = ReaderBook.TYPE_SITE;
+        tmp.id = nvl(vodId, "");
+        tmp.sourceId = nvl(siteKey, "");
+        tmp.title = vodName == null ? "" : vodName;
+        return tmp;
     }
 
     private String nvl(String a, String b) {
@@ -771,13 +868,15 @@ public class WebReaderActivity extends AppCompatActivity {
             try {
                 content = book.isLegado()
                         ? LegadoBookService.chapterContent(book, safe)
-                        : LocalBookContent.chapter(book, safe);
+                        : (book.isSite() ? siteChapterText(book, safe) : LocalBookContent.chapter(book, safe));
             } catch (Throwable e) {
                 SpiderDebug.log(TAG, "readerBookContent failed id=%s at=%d", book.id, safe);
                 SpiderDebug.log(TAG, e);
             }
             data.put("content", content);
             data.put("restore", restoreAnchor > 0);
+            SpiderDebug.log(TAG, "readerBookJson id=%s format=%s chapters=%d at=%d content=%d",
+                    book.id, book.format, book.chapterCount(), safe, content.length());
             return data.toString();
         } catch (Throwable e) {
             SpiderDebug.log(TAG, e);
@@ -796,6 +895,23 @@ public class WebReaderActivity extends AppCompatActivity {
             arr.put(o);
         }
         return arr;
+    }
+
+
+    /**
+     * 站点书中某一章的正文。
+     *
+     * <p>只有打开这本书时那一次请求的正文随 payload 一起带进来（{@code book.text}）；
+     * 其余章节由目录点击触发 {@code resolveChapterSelf} 按需解析。
+     */
+    private String siteChapterText(ReaderBook book, int at) {
+        if (book == null || at < 0 || at >= book.chapterCount()) return "";
+        if (at != book.textChapter) return "";
+        String raw = book.text == null ? "" : book.text;
+        String body = raw.trim();
+        // 图集（pics/manga 协议）不是正文，原样交回去给漫画渲染；小说正文剥掉协议后净化
+        if (body.startsWith("pics://") || body.startsWith("manga://")) return raw;
+        return ReplacePurifier.apply(book, parseNovel(raw).optString("content", ""));
     }
 
     private String chapterName(int at) {
@@ -1265,10 +1381,18 @@ public class WebReaderActivity extends AppCompatActivity {
     @JavascriptInterface
     public void toggleShelf() {
         runOnUiThread(() -> {
-            if (readerBook == null || !readerBook.isLegado()) return;
+            if (readerBook == null || (!readerBook.isLegado() && !readerBook.isSite())) return;
             if (ReaderBookStore.get().find(readerBook.id) == null) {
                 try {
-                    LegadoBookService.saveToShelf(readerBook);
+                    if (readerBook.isSite()) {
+                        ReaderBookStore.get().upsert(readerBook.copy());
+                        int at = Math.max(0, readerBook.lastChapter);
+                        ReaderHistory.save(record, chapterName(at), readerBook.chapterScheme() + at, 0, 0);
+                    } else {
+                        LegadoBookService.saveToShelf(readerBook);
+                    }
+                    // 收藏成功了就别再在退出时弹「是否加入书架」
+                    previewBook = false;
                     ReaderToast.show(this, "已加入书架");
                 } catch (Throwable e) {
                     ReaderToast.show(this, e.getMessage() == null ? "加入书架失败" : e.getMessage());
@@ -1300,8 +1424,9 @@ public class WebReaderActivity extends AppCompatActivity {
         } catch (Throwable ignore) {
         }
         boolean replace = readerBook == null || ReplaceRulePreference.isEnabled(readerBook.siteKey());
+        boolean shelfable = readerBook != null && (readerBook.isLegado() || readerBook.isSite());
         evalJs("window.__onReaderMode && window.__onReaderMode({legado:" + legado + ",inShelf:" + shelf
-                + ",replaceRule:" + replace + "})");
+                + ",shelfable:" + shelfable + ",replaceRule:" + replace + "})");
     }
 
     /** 阅读页设置里的「替换净化」开关：只对当前这本书生效，改完由页面重载当前章。 */
@@ -1527,11 +1652,24 @@ public class WebReaderActivity extends AppCompatActivity {
                 com.fongmi.android.tv.bean.Result r = com.fongmi.android.tv.api.SiteApi.playerContent(siteKey, flag, chapterUrl);
                 String u = r.getRealUrl();
                 String t = u == null ? "" : u.trim();
-                if (t.startsWith("novel://")) kindOut = 1;
-                else if (t.startsWith("pics://") || t.startsWith("manga://")) kindOut = 2;
-                else if (r.needParse()) needHost = true;
-                else kindOut = kind; // 站点已判定为阅读源，内容按当前类型处理
-                payloadOut = u;
+                // XBPQ 这类站点的正文放在 content 里，url 为空：先认它，否则切章永远拿不到内容
+                String contentText = com.fongmi.android.tv.utils.XbpqContentUtil.novelText(r);
+                if (!contentText.isEmpty()) {
+                    kindOut = kind == 0 ? 1 : kind;
+                    payloadOut = contentText;
+                } else if (t.startsWith("novel://")) {
+                    kindOut = 1;
+                    payloadOut = u;
+                } else if (t.startsWith("pics://") || t.startsWith("manga://")) {
+                    kindOut = 2;
+                    payloadOut = u;
+                } else if (r.needParse()) {
+                    needHost = true;
+                    payloadOut = u;
+                } else {
+                    kindOut = kind; // 站点已判定为阅读源，内容按当前类型处理
+                    payloadOut = u;
+                }
                 SpiderDebug.log(TAG, "resolveChapter kind=%d needHost=%b len=%d url=%s",
                         kindOut, needHost, u == null ? 0 : u.length(), chapterUrl);
             } catch (Throwable e) {
@@ -1584,6 +1722,39 @@ public class WebReaderActivity extends AppCompatActivity {
 
     /** 书架书目切章：只读该章正文，目录/标题随新数据一起更新。 */
     private void loadReaderBookChapter(String chapterUrl) {
+        if (readerBook != null && readerBook.isSite()) {
+            int at = readerBook.chapterIndex(chapterUrl);
+            String raw = at >= 0 && at < readerBook.chapterCount() ? readerBook.chapters.get(at).url() : "";
+            if (TextUtils.isEmpty(raw)) {
+                chapterFailed();
+                return;
+            }
+            // 已经取到过这一章就直出，省一次站点请求
+            String cached = siteChapterText(readerBook, at);
+            if (!TextUtils.isEmpty(cached)) {
+                index = at;
+                new Thread(() -> {
+                    try {
+                        JSONObject d = new JSONObject();
+                        d.put("kind", 1);
+                        d.put("content", cached);
+                        d.put("title", chapterName(at));
+                        d.put("pdfFile", "");
+                        d.put("images", new JSONArray());
+                        String json = d.toString();
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            injectChapter(json);
+                        });
+                    } catch (Throwable e) {
+                        runOnUiThread(this::chapterFailed);
+                    }
+                }).start();
+                return;
+            }
+            resolveChapterSelf(raw);
+            return;
+        }
         new Thread(() -> {
             try {
                 int at = readerBook.chapterIndex(chapterUrl);
@@ -1646,6 +1817,35 @@ public class WebReaderActivity extends AppCompatActivity {
         return pdfs.get(0);
     }
 
+
+    /**
+     * 由「打开时已有的那一章正文 + 线路章节表」立一本站点书。
+     *
+     * @return 站点书；章节表为空时返回 null
+     */
+    private ReaderBook buildSiteBook() {
+        ReaderBook book = new ReaderBook();
+        book.type = ReaderBook.TYPE_SITE;
+        String id = vodId == null ? "" : vodId.trim();
+        if (id.isEmpty()) id = "n" + Integer.toHexString(Math.abs(vodName == null ? 0 : vodName.hashCode()));
+        book.id = id;
+        book.sourceId = siteKey == null ? "" : siteKey;
+        book.variable = flag == null ? "" : flag;
+        book.title = vodName == null ? "" : vodName;
+        book.cover = vodPic == null ? "" : vodPic;
+        book.text = payload;
+        book.textChapter = Math.max(0, index);
+        book.lastChapter = Math.max(0, index);
+        for (int i = 0; i < chapters.size(); i++) {
+            Episode e = chapters.get(i);
+            String name = e == null ? "" : e.getName();
+            String url = e == null ? "" : e.getUrl();
+            book.chapters.add(new ReaderChapter(name == null || name.isEmpty() ? "第" + (i + 1) + "章" : name, 0, 0, url));
+        }
+        book.updatedAt = System.currentTimeMillis();
+        SpiderDebug.log(TAG, "siteBook id=%s chapters=%d text=%d", book.id, book.chapterCount(), book.text.length());
+        return book;
+    }
     /**
      * 播放器解析完成后回传结果（由 NovelRouter.routeReaderEngine 调用，已在主线程）。
      * 把 novel:// / pics:// 解析成阅读数据注入 HTML。
@@ -1697,7 +1897,8 @@ public class WebReaderActivity extends AppCompatActivity {
                 JSONObject n = parseNovel(payload);
                 d.put("kind", 1);
                 d.put("title", n.optString("title", title == null ? "" : title));
-                d.put("content", n.optString("content", ""));
+                // 站点书正文与书源书、本地书同一套替换净化（origin 为 null，按书名 + 通用规则匹配）
+                d.put("content", ReplacePurifier.apply(purifyBook(), n.optString("content", "")));
                 d.put("images", new JSONArray());
                 d.put("pdfFile", "");
             } else {
@@ -2120,9 +2321,23 @@ public class WebReaderActivity extends AppCompatActivity {
             confirmExit();
             return;
         }
+        // 页面渲染卡住/WebView 已崩时，evaluateJavascript 的回调可能永远不来，
+        // 以前就直接卡在阅读页出不去。这里给一个超时兜底：JS 不回话也照常退出。
+        final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
+        final boolean[] answered = new boolean[]{false};
+        Runnable fallback = () -> {
+            if (answered[0]) return;
+            answered[0] = true;
+            SpiderDebug.log(TAG, "readerBack timeout, exit directly");
+            confirmExit();
+        };
+        handler.postDelayed(fallback, 600);
         webView.evaluateJavascript(
                 "(function(){try{return !!(window.readerHandleBack&&window.readerHandleBack())}catch(e){return false}})()",
                 value -> {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                    handler.removeCallbacks(fallback);
                     // evaluateJavascript 返回的是 JSON 字面量，布尔 true 会带引号（"true"）。
                     // 直接和 "true" 比较永远不成立，导致有浮层时也退出阅读。
                     String result = value == null ? "" : value.replace("\"", "").trim();
@@ -2133,6 +2348,8 @@ public class WebReaderActivity extends AppCompatActivity {
 
     /** 未收藏的临时阅读退出前询问一次；确认后才落书架，阅读本身不自动收藏。 */
     private void confirmExit() {
+        // 阅读过程中已经点五星收藏过，退出就不该再问一次「是否加入书架」
+        if (previewBook && inShelf()) previewBook = false;
         if (!previewBook || addShelfAsked || isFinishing()) {
             finish();
             return;
@@ -2147,13 +2364,24 @@ public class WebReaderActivity extends AppCompatActivity {
                 .show();
     }
 
+    /** 本书当前是否已在书架（收藏星标 / 退出询问共用这一个判据）。 */
+    private boolean inShelf() {
+        if (readerBook == null) return false;
+        try {
+            return ReaderBookStore.get().find(readerBook.id) != null;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
     private void addPreviewToShelf() {
         try {
             if (readerBook == null) {
                 finish();
                 return;
             }
-            LegadoBookService.saveToShelf(readerBook);
+            if (readerBook.isSite()) ReaderBookStore.get().upsert(readerBook.copy());
+            else LegadoBookService.saveToShelf(readerBook);
             Progress p = lastProgress;
             if (!p.chapterUrl.isEmpty()) {
                 ReaderBookStore.get().updateProgress(readerBook.id, index, p.anchor, p.total);
@@ -2262,7 +2490,16 @@ public class WebReaderActivity extends AppCompatActivity {
         restoreAnchor = 0;
         restoreTotal = 0;
         pendingRestoreUrl = null;
-        record = new ReaderHistory.Record(siteKey, vodId, flag, vodName, vodPic);
+        if (readerBook != null && readerBook.isSite()) {
+            // 站点书的身份用 site://<id>（书架/进度/收藏都以它为准），siteKey 变量留给站点解析
+            siteKey = readerBook.sourceId == null || readerBook.sourceId.isEmpty() ? siteKey : readerBook.sourceId;
+            // 从书架打开时 Intent 不带 flag，线路名就取书里存的 variable
+            if (TextUtils.isEmpty(flag)) flag = readerBook.variable == null ? "" : readerBook.variable;
+            vodId = readerBook.vodId();
+            record = new ReaderHistory.Record(readerBook.siteKey(), readerBook.vodId(), flag, vodName, vodPic);
+        } else {
+            record = new ReaderHistory.Record(siteKey, vodId, flag, vodName, vodPic);
+        }
         loadLocalFileAsync();
     }
 

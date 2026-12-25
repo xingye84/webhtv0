@@ -1,6 +1,7 @@
 package com.fongmi.android.tv.ui.fragment;
 
 import android.net.Uri;
+import android.text.TextUtils;
 import android.view.LayoutInflater;
 import android.view.Menu;
 import android.view.MenuItem;
@@ -14,10 +15,8 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.fragment.app.Fragment;
 import androidx.fragment.app.FragmentManager;
-import androidx.fragment.app.FragmentStatePagerAdapter;
 import androidx.lifecycle.ViewModelProvider;
 import androidx.viewbinding.ViewBinding;
-import androidx.viewpager.widget.PagerAdapter;
 import androidx.viewpager.widget.ViewPager;
 
 import com.fongmi.android.tv.App;
@@ -51,6 +50,7 @@ import com.fongmi.android.tv.ui.activity.FollowingActivity;
 import com.fongmi.android.tv.ui.activity.HistoryActivity;
 import com.fongmi.android.tv.ui.activity.KeepActivity;
 import com.fongmi.android.tv.ui.activity.SearchActivity;
+import com.fongmi.android.tv.ui.adapter.CategoryPagerAdapter;
 import com.fongmi.android.tv.ui.adapter.TypeAdapter;
 import com.fongmi.android.tv.ui.base.BaseFragment;
 import com.fongmi.android.tv.ui.dialog.ApkPushDialog;
@@ -66,6 +66,7 @@ import com.fongmi.android.tv.ui.dialog.PushPlayDialog;
 import com.fongmi.android.tv.ui.dialog.PushPlayUrlDialog;
 import com.fongmi.android.tv.ui.dialog.ReceiveDialog;
 import com.fongmi.android.tv.ui.dialog.SiteDialog;
+import com.fongmi.android.tv.ui.dialog.SiteViewDialog;
 import com.fongmi.android.tv.ui.dialog.TypeDialog;
 import com.fongmi.android.tv.ui.dialog.WebPlayerDialog;
 import com.fongmi.android.tv.utils.ImgUtil;
@@ -183,7 +184,27 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
         mBinding.type.setHasFixedSize(true);
         mBinding.type.setItemAnimator(null);
         mBinding.type.setAdapter(mAdapter = new TypeAdapter(this));
+        setPager();
+    }
+
+    private void setPager() {
         mBinding.pager.setAdapter(new PageAdapter(getChildFragmentManager()));
+    }
+
+    private void clearPages() {
+        for (Fragment child : getChildFragmentManager().getFragments()) {
+            if (child instanceof FilterDialog dialog) dialog.dismissAllowingStateLoss();
+        }
+        if (mBinding.pager.getAdapter() instanceof PageAdapter adapter) adapter.clearPages(mBinding.pager);
+    }
+
+    private void setCategories(Result result) {
+        clearPages();
+        mAdapter.setItems(mResult = result);
+        setPager();
+        setFabVisible(0);
+        mBinding.typeMore.setVisibility(View.GONE);
+        mBinding.type.post(this::updateTypeMoreVisible);
     }
 
     private void setWebView() {
@@ -198,11 +219,7 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
 
     private void setAdapter(Result result) {
         if (mWeb != null && mWeb.isVisible()) return;
-        mAdapter.addAll(mResult = result);
-        notifyPagerAdapter();
-        mBinding.typeMore.setVisibility(View.GONE);
-        mBinding.type.post(this::updateTypeMoreVisible);
-        setFabVisible(0);
+        setCategories(result);
         updateToolbarMenu();
         hideProgress();
         showContent();
@@ -235,7 +252,10 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
     }
 
     private void onTop(View view) {
-        getFragment().scrollToTop();
+        if (mAdapter.getItemCount() > 0) {
+            FolderFragment fragment = getFragment();
+            if (fragment != null) fragment.scrollToTop();
+        }
         mBinding.top.setVisibility(View.INVISIBLE);
         if (mBinding.filter.getVisibility() == View.INVISIBLE) mBinding.filter.show();
         else if (mBinding.link.getVisibility() == View.INVISIBLE) mBinding.link.show();
@@ -295,7 +315,10 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
     }
 
     private void onFilter(View view) {
-        if (mAdapter.getItemCount() > 0) FilterDialog.create().filter(mAdapter.get(mBinding.pager.getCurrentItem()).getFilters()).show(this);
+        if (mAdapter.getItemCount() > 0) {
+            FolderFragment fragment = getFragment();
+            if (fragment != null) FilterDialog.create().filter(fragment.getFilters()).show(this);
+        }
     }
 
     private boolean onMenuItemClick(MenuItem item) {
@@ -320,6 +343,8 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
         else if (item.getItemId() == R.id.download_manager) DownloadManagerActivity.start(requireActivity());
         else if (item.getItemId() == R.id.following) FollowingActivity.start(requireActivity(), null);
         else if (item.getItemId() == R.id.lab) LabActivity.start(requireActivity());
+        else if (item.getItemId() == R.id.view_setting)
+            SiteViewDialog.show(requireActivity(), getHome().getKey(), getResult().getTypes(), RefreshEvent::home);
         else if (item.getItemId() == R.id.web_home_fullscreen) onWebHomeFullscreen();
         else return false;
         return true;
@@ -379,6 +404,9 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
         if (following != null) following.setVisible(FollowingSettings.isEnabled());
         MenuItem lab = menu.findItem(R.id.lab);
         if (lab != null) lab.setVisible(LabConfig.get().getNavEntry());
+        // 视图设置按源生效，没有首页源时没有意义。
+        MenuItem viewSetting = menu.findItem(R.id.view_setting);
+        if (viewSetting != null) viewSetting.setVisible(getHome() != null && !TextUtils.isEmpty(getHome().getKey()));
         updateFollowingBadge();
     }
 
@@ -485,9 +513,7 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
         showProgress();
         if (mWeb != null) mWeb.hide();
         updateToolbarMenu();
-        clearPagerTypes();
-        mBinding.pager.setAdapter(new PageAdapter(getChildFragmentManager()));
-        setFabVisible(0);
+        setCategories(Result.empty());
         mViewModel.homeContent();
     }
 
@@ -506,14 +532,10 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
     }
 
     private void clearPagerTypes() {
-        mAdapter.clear();
+        clearPages();
+        mAdapter.setItems(Result.empty());
+        setPager();
         mBinding.typeMore.setVisibility(View.GONE);
-        notifyPagerAdapter();
-    }
-
-    private void notifyPagerAdapter() {
-        PagerAdapter adapter = mBinding.pager.getAdapter();
-        if (adapter != null) adapter.notifyDataSetChanged();
     }
 
     public Result getResult() {
@@ -545,6 +567,20 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
     }
 
     @Subscribe(threadMode = ThreadMode.MAIN)
+    public void onHomeContent(RefreshEvent.HomeContent event) {
+        Site site = getHome();
+        if (!event.matchesSite(site.getKey())) return;
+        if (mWeb != null && mWeb.isVisible()) {
+            if (!mWeb.load(site, true)) {
+                showNativeContent();
+                homeContent();
+            }
+            return;
+        }
+        mViewModel.refreshHomeContent(site);
+    }
+
+    @Subscribe(threadMode = ThreadMode.MAIN)
     public void onRefreshEvent(RefreshEvent event) {
         switch (event.getType()) {
             case HOME:
@@ -568,7 +604,7 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
                 break;
             case CATEGORY:
                 if (mWeb != null && mWeb.isVisible()) return;
-                getFragment().onRefresh();
+                if (mAdapter.getItemCount() > 0) getFragment().onRefresh();
                 break;
         }
     }
@@ -671,13 +707,17 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
 
     @Override
     public void onItemClick(int position, Class item) {
+        if (position < 0 || position >= mAdapter.getItemCount() || mAdapter.get(position) != item) return;
         mBinding.pager.setCurrentItem(position);
         mAdapter.setSelected(position);
     }
 
     @Override
     public void setFilter(String key, Value value) {
-        getFragment().setFilter(key, value);
+        if (mAdapter.getItemCount() > 0) {
+            FolderFragment fragment = getFragment();
+            if (fragment != null) fragment.setFilter(key, value);
+        }
     }
 
     @Override
@@ -869,7 +909,7 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
     }
 
 
-    class PageAdapter extends FragmentStatePagerAdapter {
+    class PageAdapter extends CategoryPagerAdapter {
 
         public PageAdapter(@NonNull FragmentManager fm) {
             super(fm);
@@ -885,10 +925,6 @@ public class VodFragment extends BaseFragment implements ConfigListener, SiteLis
         @Override
         public int getCount() {
             return mAdapter.getItemCount();
-        }
-
-        @Override
-        public void destroyItem(@NonNull ViewGroup container, int position, @NonNull Object object) {
         }
     }
 }
