@@ -77,6 +77,14 @@ public class SiteApi {
     public static final String PUSH = "push_agent";
     /** 进详情前等在跑的 init 落完的上限，见 {@link SiteContext#awaitQuiescent}。 */
     private static final long DETAIL_QUIET_TIMEOUT_MS = 900L;
+    /**
+     * 详情缓存的结构版本：详情解析语义一变就抬这个数，让老缓存整体失效。
+     * v2：hiker 源不再把「详情页地址」当成唯一一集（那批脏缓存必须作废，否则站点恢复后仍是 1 集）。
+     * v3：详情页选集里混进封面图/收藏按钮、一集被 $ 切碎的脏数据要作废。
+     * v6：条目地址落在规则 pages 的详情页（青花瓷 erji）时改用该页规则取详情，旧的「只有 1 集原始地址」作废。
+     * v7：整条条目就是一段 {@code @lazyRule} 点击脚本时按单集交付（以前被按换行拆成 8 集的脏缓存要作废）。
+     */
+    private static final int DETAIL_CACHE_VERSION = 7;
 
     public static final String PREPARED_TRANSPORT = "com.fongmi.android.tv.extra.PREPARED_TRANSPORT";
     private static final Pattern PIC_HEADERS = Pattern.compile("@(?:Headers|Cookie|Referer|User-Agent)=");
@@ -237,8 +245,8 @@ public class SiteApi {
             String home = crash ? "" : spider.homeContent(true);
             String video = crash ? "" : spider.homeVideoContent();
             Prefers.put("crash", false);
-            SpiderDebug.log("home", home);
-            SpiderDebug.log("homeVideo", video);
+            logPayload("home", "home", home);
+            logPayload("homeVideo", "homeVideo", video);
             SiteContext.markWarm(site);
             List<Vod> list = Result.fromJson(video).getList();
             Result result;
@@ -256,7 +264,7 @@ public class SiteApi {
             params.put("filter", "true");
             try (Response response = newCall(site.fetchExt(), params).execute()) {
                 String homeContent = requireHomeBody(response);
-                SpiderDebug.log("home", homeContent);
+                logPayload("home", "home", homeContent);
                 Result result = parseStrictHomeResult(site, response.request().url(), homeContent);
                 setTypes(site, result);
                 return result;
@@ -264,7 +272,7 @@ public class SiteApi {
         } else {
             try (Response response = OkHttp.newCall(site.getApi(), site.getHeader()).execute()) {
                 String homeContent = requireHomeBody(response);
-                SpiderDebug.log("home", homeContent);
+                logPayload("home", "home", homeContent);
                 Result result = fetchPic(site, parseStrictHomeResult(site, response.request().url(), homeContent));
                 setTypes(site, result);
                 return result;
@@ -287,7 +295,7 @@ public class SiteApi {
 
     @NonNull
     private static Result categoryContentRaw(@NonNull String key, @NonNull String tid, @NonNull String page, boolean filter, @NonNull HashMap<String, String> extend) throws Exception {
-        SpiderDebug.log("category", "key=%s,tid=%s,page=%s,filter=%s,extend=%s", key, tid, page, filter, extend);
+        SpiderDebug.log("category", "key=%s,tid=%s,page=%s,filter=%s %s", key, tid, page, filter, extendShape(extend));
         Site site = VodConfig.get().getSite(key);
         SiteContext.markBrowse(site);
         if (isSpider(site)) {
@@ -297,7 +305,7 @@ public class SiteApi {
             SiteContext.ensureOwner(site, categorySpider);
             String categoryContent = categorySpider.categoryContent(tid, page, filter, extend);
             SiteContext.markWarm(site);
-            SpiderDebug.log("category", categoryContent);
+            logPayload("category", "category", categoryContent);
             return Result.fromJson(categoryContent);
         } else {
             ArrayMap<String, String> params = new ArrayMap<>();
@@ -341,6 +349,105 @@ public class SiteApi {
         }
     }
 
+    /**
+     * 大块返回体只记「形状」，不记原文。
+     *
+     * <p>整段首页/分类 JSON 落日志会连脚本一起打出来：一条首页响应就是两万字、十几个分组，
+     * 日志被切成十几段之后，真正要看的「有几组筛选、每组几个取值、列表几条」全被埋掉了。
+     * 这里只留长度 + 分类名单 + 筛选组与取值数 + 条目抽样，排查时一眼能对，也不会刷屏。
+     */
+    private static void logPayload(String tag, String label, String json) {
+        if (TextUtils.isEmpty(json)) {
+            SpiderDebug.log(tag, "%s 空返回", label);
+            return;
+        }
+        SpiderDebug.log(tag, "%s %s", label, payloadShape(json));
+    }
+
+    private static String payloadShape(String json) {
+        StringBuilder sb = new StringBuilder("len=").append(json.length());
+        try {
+            JSONObject object = new JSONObject(json);
+            org.json.JSONArray classes = object.optJSONArray("class");
+            if (classes != null) {
+                sb.append(" 分类=").append(classes.length()).append('[');
+                for (int i = 0, n = 0; i < classes.length() && n < 8; i++, n++) {
+                    JSONObject item = classes.optJSONObject(i);
+                    if (item == null) continue;
+                    String name = item.optString("type_name");
+                    if (TextUtils.isEmpty(name)) name = item.optString("name");
+                    if (n > 0) sb.append(',');
+                    sb.append(clip(name));
+                }
+                if (classes.length() > 8) sb.append(",…");
+                sb.append(']');
+            }
+            JSONObject filters = object.optJSONObject("filters");
+            if (filters != null) {
+                int groups = 0;
+                StringBuilder names = new StringBuilder();
+                for (java.util.Iterator<String> it = filters.keys(); it.hasNext(); ) {
+                    org.json.JSONArray list = filters.optJSONArray(it.next());
+                    if (list == null) continue;
+                    for (int i = 0; i < list.length(); i++) {
+                        JSONObject group = list.optJSONObject(i);
+                        if (group == null) continue;
+                        org.json.JSONArray values = group.optJSONArray("value");
+                        if (values == null || values.length() == 0) continue;
+                        groups++;
+                        if (groups <= 8) names.append(groups > 1 ? "," : "").append(clip(group.optString("name"))).append(':').append(values.length());
+                    }
+                }
+                sb.append(" 筛组=").append(groups).append('[').append(names).append(']');
+            }
+            org.json.JSONArray list = object.optJSONArray("list");
+            if (list != null) {
+                sb.append(" 条目=").append(list.length()).append('[');
+                for (int i = 0, n = 0; i < list.length() && n < 4; i++, n++) {
+                    JSONObject item = list.optJSONObject(i);
+                    if (item == null) continue;
+                    if (n > 0) sb.append(',');
+                    sb.append(clip(item.optString("vod_name")));
+                }
+                if (list.length() > 4) sb.append(",…");
+                sb.append(']');
+                // 详情页要看的就是线路：线路名和条数比整段播放列表有用得多，也不会刷屏。
+                JSONObject first = list.optJSONObject(0);
+                String from = first == null ? "" : first.optString("vod_play_from");
+                if (!TextUtils.isEmpty(from)) {
+                    String[] flags = from.split("\\$\\$\\$");
+                    sb.append(" 线路=").append(flags.length).append('[');
+                    for (int i = 0; i < flags.length && i < 8; i++) {
+                        if (i > 0) sb.append(',');
+                        sb.append(clip(flags[i]));
+                    }
+                    if (flags.length > 8) sb.append(",…");
+                    sb.append(']');
+                }
+            }
+            if (classes == null && filters == null && list == null) {
+                sb.append(" 键数=").append(object.length()).append(" 首段=").append(clip(json));
+            }
+        } catch (Throwable e) {
+            sb.append(" 非 JSON 首段=").append(clip(json));
+        }
+        return sb.toString();
+    }
+
+    /** 筛选条上带过来的 extend 是整段点击脚本，直接打会把日志刷满：只记维度数与每维长度。 */
+    private static String extendShape(HashMap<String, String> extend) {
+        if (extend == null || extend.isEmpty()) return "extend=0";
+        int total = 0;
+        StringBuilder sb = new StringBuilder("extend=").append(extend.size()).append('[');
+        for (java.util.Iterator<java.util.Map.Entry<String, String>> it = extend.entrySet().iterator(); it.hasNext(); ) {
+            java.util.Map.Entry<String, String> entry = it.next();
+            String value = entry.getValue() == null ? "" : entry.getValue();
+            total += value.length();
+            sb.append(entry.getKey()).append(':').append(value.length()).append(' ');
+        }
+        return sb.append("总长=").append(total).append(']').toString();
+    }
+
     private static String clip(String text) {
         if (text == null) return "";
         String one = text.replace("\n", " ").replace("\r", " ");
@@ -351,13 +458,41 @@ public class SiteApi {
     @NonNull
     private static Result parseSpiderDetail(String detailContent) {
         TmdbSourceCredentialIngress.Ingress ingress = TmdbSourceCredentialIngress.extractRootAndStrip(detailContent);
-        SpiderDebug.log("detail", ingress.getSanitizedJson());
+        logPayload("detail", "detail", ingress.getSanitizedJson());
         return Result.fromJson(ingress.getSanitizedJson());
     }
 
     @NonNull
     public static Result detailContent(@NonNull String key, @NonNull String id) throws Exception {
         return detailContent(key, id, false);
+    }
+
+    /**
+     * 懒加载线路：详情里那条线路只有名字、没有剧集时，宿主在用户切到它时来取一次。
+     *
+     * <p>只有声明了这条能力的源才会给出内容（目前是海阔规则：每条线路都要替用户点一次 chip 重跑页面）。
+     * 取不到就返回空——调用方保持「这条线路暂时没有剧集」，不要退化成报错。
+     */
+    @NonNull
+    public static Result lineContent(@NonNull String key, @NonNull String vodId, @NonNull String flag) throws Exception {
+        Site site = VodConfig.get().getSite(key);
+        if (site == null || site.isEmpty() || TextUtils.isEmpty(vodId) || TextUtils.isEmpty(flag)) return Result.empty();
+        Spider spider;
+        try {
+            spider = site.recent().spider();
+        } catch (Throwable e) {
+            SpiderDebug.log("line", "spider unavailable key=%s err=%s", key, e.toString());
+            return Result.empty();
+        }
+        String content = spider.lineContent(vodId, flag);
+        SpiderDebug.log("line", "key=%s,flag=%s,len=%d", key, flag, content == null ? 0 : content.length());
+        if (TextUtils.isEmpty(content)) return Result.empty();
+        Result result = Result.fromJson(content);
+        // 与 detailContent 同一步：Result.fromJson 只做反序列化，线路表不会从 vod_play_from/vod_play_url
+        // 建出来（Vod.setFlags 才会）。少了这一步，调用方拿到 vod.getFlags() 永远是空表，
+        // 于是一条取回了 50 集的懒加载线路被判成「返回空剧集」。
+        if (!result.getList().isEmpty()) Source.get().parse(result.getVod().setFlags());
+        return result;
     }
 
     @NonNull
@@ -462,6 +597,17 @@ public class SiteApi {
             SpiderDebug.log("detail-cache", "skip key=%s,id=%s reason=noPlayableContent", key, id);
             return;
         }
+        if (isWebPageFallback(result)) {
+            // 网页播放是「解析失败」的退化入口，不是真数据：缓存它，站点恢复后点进来仍然只有那一集。
+            SpiderDebug.log("detail-cache", "skip key=%s,id=%s reason=webPageFallback", key, id);
+            return;
+        }
+        if (com.fongmi.android.tv.plugin.hiker.HikerSpider.isPendingOnlyDetail(id)) {
+            // 海阔视图点播时递给宿主的是「那一页的剧集」，只有一条线：它不是这条内容的真实线路表。
+            // 缓存住就等于把这条内容锁成「线路1」整整一个 TTL，所以按一次性数据对待。
+            SpiderDebug.log("detail-cache", "skip key=%s,id=%s reason=pendingSingleLine", key, id);
+            return;
+        }
         if (CatWebEvent.requestedAfter(beforeSpider)) {
             SpiderDebug.log("detail-cache", "skip key=%s,id=%s reason=webOpened", key, id);
             return;
@@ -499,8 +645,21 @@ public class SiteApi {
 
     private static String detailCacheSourceKey(String key, Site site) {
         if (site == null) return key;
-        int signature = Objects.hash(site.getType(), site.getApi(), site.getExt(), site.getHeader());
+        // DETAIL_CACHE_VERSION 参与签名：解析逻辑变了就抬版本，让旧数据（比如「详情页地址被当成唯一一集」）
+        // 不再命中，而不是等用户自己去清缓存。
+        int signature = Objects.hash(site.getType(), site.getApi(), site.getExt(), site.getHeader(), DETAIL_CACHE_VERSION);
         return key + "#" + Integer.toHexString(signature);
+    }
+
+    /** hiker 源解析失败时的「网页播放」退化线路：唯一一集就是详情页本身。 */
+    private static boolean isWebPageFallback(Result result) {
+        Vod vod = result.getVod();
+        if (vod == null) return false;
+        for (Flag flag : vod.getFlags()) {
+            if (!com.fongmi.android.tv.plugin.hiker.HikerSpider.WEB_FALLBACK_LINE.equals(flag.getFlag())) continue;
+            if (flag.getEpisodes() != null && flag.getEpisodes().size() == 1) return true;
+        }
+        return false;
     }
 
     private static Result applyPushTitle(PushParser.Parsed push, Result result) {

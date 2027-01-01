@@ -175,6 +175,24 @@ private AudioHistory.Record audioHistoryRecord;
         context.stopService(new Intent(context, PlaybackService.class));
     }
 
+    /**
+     * 播放页退出时的兜底收口：页面拿不到服务引用（连接已失效 / 服务被上层页面停掉后重建）时，
+     * 不能再只靠一个异步的控制器去停播——那一步常常落空，声音就留在后台。
+     *
+     * <p>判据仍然只认「有没有别人持有」：还有别的绑定者就一点都不碰；没人持有就把它当成本页的
+     * 残留会话收掉（停媒体 + 撤前台 + 停服务）。
+     */
+    public static void releaseIfUnowned(Context context) {
+        PlaybackService service = Server.get().getService();
+        if (service == null) {
+            context.stopService(new Intent(context, PlaybackService.class));
+            return;
+        }
+        if (service.hasBindingOwner()) return;
+        service.suspend();
+        context.stopService(new Intent(context, PlaybackService.class));
+    }
+
     public void replaceBinding(Runnable callback) {
         if (onNewBinding != null && onNewBinding != callback) onNewBinding.run();
         onNewBinding = callback;
@@ -811,6 +829,11 @@ private AudioHistory.Record audioHistoryRecord;
     }
 
     @Override
+    public void onPlaybackTailError(long position, long duration, int code) {
+        playerCallbacks.forEach(callback -> callback.onPlaybackTailError(position, duration, code));
+    }
+
+    @Override
     public void onPlayerRenderRequired() {
         playerCallbacks.forEach(PlayerCallback::onPlayerRenderRequired);
     }
@@ -954,6 +977,10 @@ public void onIsPlayingChanged(boolean isPlaying) {
         }
 
         default void onReload(String msg) {
+        }
+
+        /** 片尾取不到尾部数据，播放端已按「播完」处理；宿主据此推进下一集。 */
+        default void onPlaybackTailError(long position, long duration, int code) {
         }
 
         default void onPlayerRenderRequired() {
